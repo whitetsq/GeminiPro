@@ -1,0 +1,6 @@
+{
+  "name": "GeminiPro",
+  "description": "Lightweight local CLI and Streamable HTTP MCP bridge connecting your local codebase and CLI tools directly to Gemini web.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

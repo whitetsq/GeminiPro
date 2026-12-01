@@ -1,0 +1,520 @@
+import { useState } from 'react';
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderGit2,
+  Power,
+  ShieldAlert,
+  Terminal,
+  X,
+} from 'lucide-react';
+import type { BridgeMode, BridgeStateSnapshot } from '../shared/types.ts';
+
+interface ConnectViewProps {
+  state: BridgeStateSnapshot;
+  onCopyText: (label: string, text: string) => void;
+  onDownloadCli: () => Promise<void>;
+  onPreviewCli: () => Promise<string>;
+  onDisconnectAgent: () => Promise<void>;
+  onNavigate: (tab: 'connect' | 'monitor' | 'inspector' | 'policy') => void;
+}
+
+type CliProfile = 'standard' | 'free-cli' | 'readonly';
+
+export function ConnectView({
+  state,
+  onCopyText,
+  onDownloadCli,
+  onPreviewCli,
+  onDisconnectAgent,
+  onNavigate,
+}: ConnectViewProps) {
+  const [mode, setMode] = useState<BridgeMode>('local-direct');
+  const [cliProfile, setCliProfile] = useState<CliProfile>('standard');
+  const [authStyle, setAuthStyle] = useState<'header' | 'url'>('header');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [sourcePreview, setSourcePreview] = useState<string | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+
+  const profileFlags =
+    cliProfile === 'free-cli'
+      ? ' --allow-all-cli'
+      : cliProfile === 'readonly'
+        ? ' --read-only --no-bash'
+        : '';
+
+  const bearerFlag = authStyle === 'header' ? ' --bearer-only' : '';
+
+  const startCommand =
+    mode === 'local-direct'
+      ? `node geminipro.mjs --dir .${profileFlags}${bearerFlag}`
+      : `node geminipro.mjs --relay "${state.wsAgentUrl}" --token "${state.token}" --dir .${profileFlags}`;
+
+  const handleCopy = (id: string, label: string, text: string) => {
+    onCopyText(label, text);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  };
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      await onDownloadCli();
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleOpenPreview = async () => {
+    setLoadingPreview(true);
+    try {
+      const code = await onPreviewCli();
+      setSourcePreview(code);
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setDisconnecting(true);
+    try {
+      await onDisconnectAgent();
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+
+  const effectiveAuthStyle =
+    !state.policy.allowUrlToken && mode === 'cloud-relay' ? 'header' : authStyle;
+
+  const activeMcpEndpoint =
+    effectiveAuthStyle === 'header' ? state.mcpUrlHeaderAuth : state.mcpUrlPathAuth;
+
+  return (
+    <div className="space-y-6">
+      {/* Live Connected Local Workspace Banner (only when local CLI is connected via relay) */}
+      {state.agent.connected && (
+        <section className="rounded-xl border border-[#16A34A]/40 bg-[#111827] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-[#16A34A]/15 text-[#22C55E] flex items-center justify-center shrink-0">
+              <FolderGit2 className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-sm font-medium text-white">
+                <span className="w-2 h-2 rounded-full bg-[#22C55E] shrink-0" aria-hidden="true" />
+                <span className="truncate">{state.agent.workspaceName || '本地项目已接入'}</span>
+                <span className="text-[#64748B]" aria-hidden="true">·</span>
+                <span className="font-mono text-xs text-[#94A3B8]">
+                  {state.agent.gitBranch || 'unknown'}
+                </span>
+              </div>
+              <div className="text-xs text-[#94A3B8] font-mono truncate mt-0.5">
+                {state.agent.rootPath || '已通过云端中继在线'}
+                {state.agent.platform ? ` · ${state.agent.platform}` : ''}
+                {state.agent.nodeVersion ? ` · ${state.agent.nodeVersion}` : ''}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('monitor')}
+              className="px-3.5 py-2 rounded-lg border border-[#2D3A4F] bg-[#172033] hover:bg-[#1E293B] text-xs font-medium text-[#E6EDF3] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              查看实时调用流
+            </button>
+            <button
+              type="button"
+              onClick={handleDisconnect}
+              disabled={disconnecting}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 hover:bg-[#DC2626]/20 text-xs font-medium text-[#FCA5A5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>{disconnecting ? '断开中...' : '断开本地代理'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Mode & Startup Profile Bar */}
+      <section className="rounded-xl border border-[#1F2937] bg-[#111827] p-6">
+        <div className="flex flex-wrap items-start justify-between gap-6 pb-6 border-b border-[#1F2937]">
+          <div className="max-w-xl">
+            <h2 className="text-lg font-semibold text-white">连接本地工作区到网页版 Gemini</h2>
+            <p className="text-sm text-[#94A3B8] mt-1.5 leading-6">
+              极简本地 CLI 体验：仅需一个零依赖脚本文件，无需安装 npm 依赖包，即可通过标准 MCP Streamable HTTP 协议让网页版 Gemini 读写本地文件、打补丁与运行本地 CLI。
+            </p>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="连接通道切换"
+            className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-[#1F2937] shrink-0"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'local-direct'}
+              onClick={() => setMode('local-direct')}
+              className={`px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                mode === 'local-direct'
+                  ? 'bg-[#172033] text-white border border-[#2D3A4F]'
+                  : 'text-[#94A3B8] hover:text-white border border-transparent'
+              }`}
+            >
+              本地直连（独立隧道）
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'cloud-relay'}
+              onClick={() => setMode('cloud-relay')}
+              className={`px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                mode === 'cloud-relay'
+                  ? 'bg-[#172033] text-white border border-[#2D3A4F]'
+                  : 'text-[#94A3B8] hover:text-white border border-transparent'
+              }`}
+            >
+              云端 WebSocket 中继
+            </button>
+          </div>
+        </div>
+
+        {/* 3-Step Workflow */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 pt-6">
+          {/* Step 1 */}
+          <div className="flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#1F2937] pb-6 lg:pb-0 lg:pr-6">
+            <div>
+              <div className="text-xs text-[#94A3B8] font-mono tabular-nums mb-2">
+                01 · 获取单文件 CLI
+              </div>
+              <h3 className="text-sm font-semibold text-white">下载 geminipro.mjs</h3>
+              <p className="text-xs text-[#94A3B8] leading-5 mt-1.5">
+                纯 Node.js 20+ 原生标准库实现，内置路径沙箱、精准补丁引擎、Git Diff 与 Streamable HTTP 服务，源码完全透明可审计。
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleDownload}
+                disabled={downloading}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{downloading ? '生成中...' : '下载 geminipro.mjs'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenPreview}
+                disabled={loadingPreview}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#2D3A4F] bg-[#172033] hover:bg-[#1E293B] text-xs font-medium text-[#CBD5E1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                <span>{loadingPreview ? '读取中...' : '审计源码'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Step 2 */}
+          <div className="flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#1F2937] pb-6 lg:pb-0 lg:pr-6">
+            <div>
+              <div className="text-xs text-[#94A3B8] font-mono tabular-nums mb-2">
+                02 · 选择本地执行权限并启动
+              </div>
+              <h3 className="text-sm font-semibold text-white">在项目根目录运行命令</h3>
+              <div className="flex flex-wrap items-center gap-1.5 mt-3">
+                {(
+                  [
+                    { id: 'standard', label: '标准白名单' },
+                    { id: 'free-cli', label: '自由本地 CLI' },
+                    { id: 'readonly', label: '仅只读审阅' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setCliProfile(item.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      cliProfile === item.id
+                        ? 'bg-[#3B82F6]/20 text-[#93C5FD] border border-[#3B82F6]/50'
+                        : 'bg-[#0B0F17] text-[#94A3B8] border border-[#1F2937] hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3">
+              <div className="flex items-start justify-between gap-2">
+                <code className="text-xs text-[#E6EDF3] break-all leading-5">{startCommand}</code>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('start-cmd', '启动命令', startCommand)}
+                  className="p-1.5 rounded-md hover:bg-[#172033] text-[#94A3B8] hover:text-white transition-colors shrink-0 cursor-pointer"
+                  title="复制启动命令"
+                >
+                  {copiedId === 'start-cmd' ? (
+                    <Check className="w-3.5 h-3.5 text-[#22C55E]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Step 3 */}
+          <div className="flex flex-col justify-between gap-4">
+            <div>
+              <div className="text-xs text-[#94A3B8] font-mono tabular-nums mb-2">
+                03 · 填入网页版 Gemini MCP
+              </div>
+              <h3 className="text-sm font-semibold text-white">打开「连接到 MCP 服务器」</h3>
+              <p className="text-xs text-[#94A3B8] leading-5 mt-1.5">
+                {mode === 'local-direct'
+                  ? '启动后终端会自动拉起 cloudflared 临时隧道并输出本次专属的 https://xxx.trycloudflare.com/mcp 地址，直接填入即可。'
+                  : '将本应用公开部署至 Cloud Run 后，复制下方 HTTPS 地址填入网页版 Gemini，请求会经 WebSocket 实时直达本机。'}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('inspector')}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#2D3A4F] bg-[#172033] hover:bg-[#1E293B] text-xs font-medium text-[#E6EDF3] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Terminal className="w-3.5 h-3.5 text-[#3B82F6]" />
+                <span>先在自检台测通</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('policy')}
+                className="px-3 py-2 rounded-lg text-xs text-[#94A3B8] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                调整安全策略
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Endpoint & Security Guidance Split */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        {/* Left: MCP Endpoint Details */}
+        <section className="lg:col-span-7 rounded-xl border border-[#1F2937] bg-[#111827] p-6 flex flex-col justify-between gap-5">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  {mode === 'local-direct' ? '本地直连认证方式说明' : '云端中继 MCP 接入地址'}
+                </h3>
+                <p className="text-xs text-[#94A3B8] mt-0.5">
+                  标准 Streamable HTTP (2025-03-26) · 推荐优先使用 Header 鉴权避免令牌落入 URL 日志
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-[#1F2937]">
+                <button
+                  type="button"
+                  onClick={() => setAuthStyle('header')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    effectiveAuthStyle === 'header'
+                      ? 'bg-[#172033] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Header 令牌（更安全）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuthStyle('url')}
+                  disabled={!state.policy.allowUrlToken && mode === 'cloud-relay'}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                    effectiveAuthStyle === 'url'
+                      ? 'bg-[#172033] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  URL 路径令牌（一步粘贴）
+                </button>
+              </div>
+            </div>
+
+            {mode === 'local-direct' ? (
+              <div className="space-y-3 text-xs text-[#CBD5E1]">
+                <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3.5 space-y-2">
+                  <div className="text-[#94A3B8]">
+                    运行 <code className="text-[#E6EDF3]">node geminipro.mjs --dir .</code> 后，每次启动都会在本地生成全新 256-bit 随机令牌：
+                  </div>
+                  {effectiveAuthStyle === 'header' ? (
+                    <div className="font-mono space-y-1.5 text-[#E6EDF3]">
+                      <div>MCP 网址：https://&lt;随机子域&gt;.trycloudflare.com/mcp</div>
+                      <div className="text-[#93C5FD]">
+                        请求头（其他设置）：Authorization: Bearer &lt;终端打印的随机令牌&gt;
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="font-mono text-[#E6EDF3]">
+                      一步粘贴网址：https://&lt;随机子域&gt;.trycloudflare.com/mcp/&lt;终端打印的随机令牌&gt;
+                    </div>
+                  )}
+                </div>
+                <div className="text-[#94A3B8] leading-5">
+                  未安装 <code className="text-[#CBD5E1]">cloudflared</code>？一行即可安装：
+                  macOS <code className="text-[#CBD5E1]">brew install cloudflared</code> ·
+                  Windows <code className="text-[#CBD5E1]">winget install Cloudflare.cloudflared</code>。若不想装任何隧道工具，切到「云端 WebSocket 中继」即可。
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3.5">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-xs text-[#94A3B8]">
+                      {effectiveAuthStyle === 'header'
+                        ? 'MCP 服务器网址（配合 Bearer 请求头）'
+                        : 'MCP 服务器网址（内含路径令牌）'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('mcp-url', 'MCP 网址', activeMcpEndpoint)}
+                      className="flex items-center gap-1 text-xs text-[#60A5FA] hover:text-[#93C5FD] cursor-pointer"
+                    >
+                      {copiedId === 'mcp-url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>复制</span>
+                    </button>
+                  </div>
+                  <code className="block text-xs text-[#E6EDF3] break-all">{activeMcpEndpoint}</code>
+                </div>
+
+                {effectiveAuthStyle === 'header' && (
+                  <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3.5">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs text-[#94A3B8]">Authorization Header（展开「其他设置」填入）</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('bearer', 'Bearer Header', `Bearer ${state.token}`)}
+                        className="flex items-center gap-1 text-xs text-[#60A5FA] hover:text-[#93C5FD] cursor-pointer"
+                      >
+                        {copiedId === 'bearer' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>复制</span>
+                      </button>
+                    </div>
+                    <code className="block text-xs text-[#93C5FD] break-all">
+                      Bearer {state.token}
+                    </code>
+                  </div>
+                )}
+
+                <div className="text-xs text-[#94A3B8] leading-5">
+                  提示：预览链接通常带有平台登录保护，外部网页版 Gemini 无法直接访问预览域名；使用「云端 WebSocket 中继」时请先将本应用公开部署，或直接用左侧「本地直连」模式即刻接入。
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="pt-4 border-t border-[#1F2937] flex flex-wrap items-center justify-between gap-3 text-xs text-[#94A3B8]">
+            <span>协议版本 2025-03-26 · 10 个核心文件/补丁/Git/CLI 工具</span>
+            <a
+              href="https://modelcontextprotocol.io/specification/2025-03-26/basic/transports"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[#60A5FA] hover:text-[#93C5FD]"
+            >
+              <span>Streamable HTTP 规范</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+        </section>
+
+        {/* Right: Clear Security Safety Card */}
+        <section className="lg:col-span-5 rounded-xl border border-[#1F2937] bg-[#111827] p-6 flex flex-col justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 mb-3">
+              <ShieldAlert className="w-4 h-4 text-[#D97706]" />
+              <h3 className="text-sm font-semibold text-white">公网链接安全机制与使用建议</h3>
+            </div>
+            <ul className="space-y-3 text-xs text-[#CBD5E1] leading-5">
+              <li>
+                <span className="text-white font-medium">1. 优先用 Header 令牌：</span>
+                如果网页版 Gemini 的「其他设置」支持填写 Bearer 令牌，请使用「Header 令牌」模式（启动加 <code className="text-[#93C5FD]">--bearer-only</code>），避免令牌出现在 URL 或代理日志中。
+              </li>
+              <li>
+                <span className="text-white font-medium">2. 用完即关，令牌即废：</span>
+                本地直连模式每次启动都会重新生成 256-bit 随机令牌，且按 <code className="text-[#E6EDF3]">Ctrl+C</code> 关闭终端后临时隧道立刻销毁；云端模式也可在安全策略页一键重置令牌。
+              </li>
+              <li>
+                <span className="text-white font-medium">3. 严格目录隔离 + 敏感文件屏蔽：</span>
+                所有读写与符号链接解析严格锁定在启动目录内，默认拦截 <code className="text-[#E6EDF3]">.env*</code>、私钥（<code className="text-[#E6EDF3]">*.pem / *.key</code>）与 <code className="text-[#E6EDF3]">.git/config</code>。
+              </li>
+              <li>
+                <span className="text-white font-medium">4. 绝不截屏或公开分享令牌网址：</span>
+                持有完整令牌的人在你终端运行期间拥有当前目录的工具权限，不信任的项目建议加 <code className="text-[#E6EDF3]">--read-only --no-bash</code>。
+              </li>
+            </ul>
+          </div>
+
+          <div className="pt-3 border-t border-[#1F2937] flex items-center justify-between text-xs">
+            <span className="text-[#94A3B8]">当前云端策略</span>
+            <span className="font-mono text-[#E6EDF3]">
+              {state.policy.readOnly ? '只读' : '可写'} ·{' '}
+              {state.policy.shellMode === 'disabled'
+                ? '终端已关闭'
+                : state.policy.shellMode === 'allowlist'
+                  ? '命令白名单'
+                  : '自由 CLI'}
+            </span>
+          </div>
+        </section>
+      </div>
+
+      {/* Script Source Audit Modal */}
+      {sourcePreview !== null && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="geminipro.mjs 源码审计"
+        >
+          <div className="w-full max-w-4xl max-h-[85vh] rounded-xl border border-[#2D3A4F] bg-[#111827] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#1F2937]">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Code2 className="w-4 h-4 text-[#3B82F6]" />
+                <span>geminipro.mjs（零依赖本地 CLI 完整源码）</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCopy('script-src', 'CLI 源码', sourcePreview)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2D3A4F] bg-[#172033] hover:bg-[#1E293B] text-xs text-[#E6EDF3] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>复制全文</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSourcePreview(null)}
+                  className="p-1.5 rounded-lg hover:bg-[#172033] text-[#94A3B8] hover:text-white cursor-pointer"
+                  aria-label="关闭弹窗"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <pre className="flex-1 overflow-auto p-4 text-xs leading-5 font-mono text-[#CBD5E1] bg-[#0B0F17]">
+              {sourcePreview}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1232 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  AgentMetadata,
+  BridgeStateSnapshot,
+  ConsoleAuthStatus,
+  InvocationLog,
+  SecurityPolicy,
+} from './src/shared/types.ts';
+import {
+  DEFAULT_SECURITY_POLICY,
+  getActiveMcpTools,
+  isToolBlockedByPolicy,
+} from './src/server/mcpTools.ts';
+import { DemoSandboxWorkspace } from './src/server/demoSandbox.ts';
+import { generateLocalCliScript } from './src/server/cliGenerator.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+
+// -------------------- Timing-Safe Crypto & Console Passcode Guard --------------------
+function timingSafeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hashPasscode(passcode: string, saltHex?: string): { hashHex: string; saltHex: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
+  return { hashHex: derived, saltHex: salt };
+}
+
+class ConsoleAuthManager {
+  private claimedHash: { hashHex: string; saltHex: string } | null = null;
+  private envLocked = false;
+  private validSessions = new Set<string>();
+  private failedAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  constructor() {
+    const envPass = (process.env.GEMINIPRO_ADMIN_PASSCODE || '').trim();
+    if (envPass.length >= 6 && !/^MY_|^change-me/i.test(envPass)) {
+      this.claimedHash = hashPasscode(envPass);
+      this.envLocked = true;
+    }
+  }
+
+  getMode(): ConsoleAuthStatus['mode'] {
+    return this.claimedHash ? 'locked' : 'open';
+  }
+
+  isLocked(): boolean {
+    return this.claimedHash !== null;
+  }
+
+  isEnvLocked(): boolean {
+    return this.envLocked;
+  }
+
+  private addSession(token: string) {
+    this.validSessions.add(token);
+    if (this.validSessions.size > 50) {
+      const oldest = this.validSessions.values().next().value;
+      if (oldest) this.validSessions.delete(oldest);
+    }
+  }
+
+  isRateLimited(ip: string): boolean {
+    const entry = this.failedAttempts.get(ip);
+    if (!entry) return false;
+    if (Date.now() > entry.resetAt) {
+      this.failedAttempts.delete(ip);
+      return false;
+    }
+    return entry.count >= 12;
+  }
+
+  recordFailure(ip: string) {
+    const now = Date.now();
+    const entry = this.failedAttempts.get(ip);
+    if (!entry || now > entry.resetAt) {
+      this.failedAttempts.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
+    } else {
+      entry.count += 1;
+    }
+    if (this.failedAttempts.size > 500) {
+      for (const [k, v] of this.failedAttempts.entries()) {
+        if (now > v.resetAt) this.failedAttempts.delete(k);
+      }
+    }
+  }
+
+  clearFailures(ip: string) {
+    this.failedAttempts.delete(ip);
+  }
+
+  setPasscode(passcode: string): string {
+    const trimmed = passcode.trim();
+    if (trimmed.length < 6) {
+      throw new Error('口令长度至少需要 6 位字符。');
+    }
+    this.claimedHash = hashPasscode(trimmed);
+    this.envLocked = false;
+    this.validSessions.clear();
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    this.addSession(sessionToken);
+    return sessionToken;
+  }
+
+  verifyAndCreateSession(passcode: string, ip: string): string | null {
+    if (this.isRateLimited(ip)) {
+      return null;
+    }
+    if (!this.claimedHash) {
+      const sessionToken = crypto.randomBytes(32).toString('hex');
+      this.addSession(sessionToken);
+      return sessionToken;
+    }
+    const trimmed = passcode.trim();
+    const check = hashPasscode(trimmed, this.claimedHash.saltHex);
+    const ok = timingSafeEqualString(check.hashHex, this.claimedHash.hashHex);
+
+    if (!ok) {
+      this.recordFailure(ip);
+      return null;
+    }
+    this.clearFailures(ip);
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    this.addSession(sessionToken);
+    return sessionToken;
+  }
+
+  verifyBearer(token: string | null | undefined): boolean {
+    if (!this.claimedHash) return true;
+    if (!token) return false;
+    for (const valid of this.validSessions) {
+      if (timingSafeEqualString(token, valid)) return true;
+    }
+    return false;
+  }
+
+  revokeSession(token: string | null | undefined) {
+    if (!token) return;
+    this.validSessions.delete(token);
+  }
+
+  disableLock() {
+    if (this.envLocked) {
+      throw new Error('口令锁由环境变量 GEMINIPRO_ADMIN_PASSCODE 控制，无法在界面关闭。');
+    }
+    this.claimedHash = null;
+    this.validSessions.clear();
+  }
+}
+
+// -------------------- Authoritative Bridge Store --------------------
+interface PendingRpcCall {
+  resolve: (value: {
+    ok: boolean;
+    durationMs?: number;
+    result?: { text: string; diff?: InvocationLog['diff']; commandOutput?: InvocationLog['commandOutput'] };
+    error?: string;
+  }) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+class BridgeStore {
+  token = crypto.randomBytes(32).toString('hex');
+  policy: SecurityPolicy = structuredClone(DEFAULT_SECURITY_POLICY);
+  agent: AgentMetadata = { connected: false };
+  agentSocket: WebSocket | null = null;
+  consoleSockets = new Set<WebSocket>();
+  logs: InvocationLog[] = [];
+  demoSandboxEnabled = true;
+  mcpSessions = new Set<string>();
+  serverStartedAt = new Date().toISOString();
+  pendingCalls = new Map<string, PendingRpcCall>();
+  sandbox = new DemoSandboxWorkspace();
+
+  trackMcpSession(sessionId: string) {
+    this.mcpSessions.add(sessionId);
+    if (this.mcpSessions.size > 200) {
+      const oldest = this.mcpSessions.values().next().value;
+      if (oldest) this.mcpSessions.delete(oldest);
+    }
+  }
+
+  appendLog(entry: InvocationLog) {
+    this.logs.unshift(entry);
+    if (this.logs.length > 200) {
+      this.logs.length = 200;
+    }
+    this.broadcastConsole({ type: 'log:appended', log: entry });
+  }
+
+  clearLogs() {
+    this.logs = [];
+    this.broadcastConsole({ type: 'logs:cleared' });
+  }
+
+  rotateToken() {
+    this.token = crypto.randomBytes(32).toString('hex');
+    this.mcpSessions.clear();
+    if (this.agentSocket) {
+      try {
+        this.agentSocket.close(4001, 'Token rotated');
+      } catch {
+        // ignore close error
+      }
+      this.agentSocket = null;
+      this.agent = { connected: false };
+    }
+  }
+
+  disconnectAgent(reason = 'Disconnected by console') {
+    if (this.agentSocket) {
+      try {
+        this.agentSocket.close(1000, reason);
+      } catch {
+        // ignore
+      }
+      this.agentSocket = null;
+    }
+    this.agent = { connected: false };
+    this.failAllPendingCalls('Local CLI agent disconnected.');
+    this.broadcastConsole({ type: 'agent:status', agent: this.agent });
+  }
+
+  failAllPendingCalls(reason: string) {
+    for (const [id, pending] of this.pendingCalls.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+      this.pendingCalls.delete(id);
+    }
+  }
+
+  syncPolicyToAgent() {
+    if (this.agentSocket && this.agentSocket.readyState === WebSocket.OPEN) {
+      this.agentSocket.send(JSON.stringify({ type: 'policy:update', policy: this.policy }));
+    }
+  }
+
+  broadcastConsole(payload: Record<string, unknown>) {
+    const serialized = JSON.stringify(payload);
+    for (const sock of this.consoleSockets) {
+      if (sock.readyState === WebSocket.OPEN) {
+        sock.send(serialized);
+      }
+    }
+  }
+
+  buildUrlsFromBase(baseUrl: string) {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const wsBase = cleanBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return {
+      publicBaseUrl: cleanBase,
+      mcpUrlHeaderAuth: `${cleanBase}/mcp`,
+      mcpUrlPathAuth: `${cleanBase}/mcp/${this.token}`,
+      wsAgentUrl: `${wsBase}/ws/agent`,
+    };
+  }
+
+  getSnapshot(baseUrl: string): BridgeStateSnapshot {
+    const urls = this.buildUrlsFromBase(baseUrl);
+    return {
+      token: this.token,
+      ...urls,
+      agent: this.agent,
+      policy: this.policy,
+      logs: this.logs,
+      demoSandboxEnabled: this.demoSandboxEnabled,
+      activeMcpSessions: this.mcpSessions.size,
+      serverStartedAt: this.serverStartedAt,
+    };
+  }
+
+  invokeOnLocalAgent(
+    toolName: string,
+    args: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<{
+    ok: boolean;
+    durationMs?: number;
+    result?: { text: string; diff?: InvocationLog['diff']; commandOutput?: InvocationLog['commandOutput'] };
+    error?: string;
+  }> {
+    return new Promise((resolve, reject) => {
+      if (!this.agentSocket || this.agentSocket.readyState !== WebSocket.OPEN) {
+        return reject(new Error('No local GeminiPro CLI is currently connected.'));
+      }
+      const callId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.pendingCalls.delete(callId);
+        reject(new Error(`Local CLI call "${toolName}" timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+
+      this.pendingCalls.set(callId, { resolve, reject, timer });
+      this.agentSocket.send(
+        JSON.stringify({
+          type: 'tool:invoke',
+          callId,
+          toolName,
+          arguments: args,
+        })
+      );
+    });
+  }
+}
+
+const consoleAuth = new ConsoleAuthManager();
+const store = new BridgeStore();
+
+function resolvePublicBaseUrl(req: Request): string {
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol || 'http';
+  const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.get('host');
+  if (host) {
+    return `${proto}://${host}`;
+  }
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return process.env.APP_URL;
+  }
+  return `http://localhost:${PORT}`;
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  return authHeader.slice(7).trim() || null;
+}
+
+function requireConsoleAuth(req: Request, res: Response, next: NextFunction) {
+  const token = extractBearerToken(req);
+  if (!consoleAuth.verifyBearer(token)) {
+    res.status(401).json({ error: 'Console authentication required.' });
+    return;
+  }
+  next();
+}
+
+// -------------------- MCP Streamable HTTP Core Handler --------------------
+interface McpHandleResult {
+  httpStatus: number;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+async function handleMcpJsonRpc(
+  rpc: Record<string, unknown>,
+  source: 'mcp-http' | 'inspector'
+): Promise<McpHandleResult> {
+  const started = Date.now();
+  const id = rpc.id as string | number | null | undefined;
+  const method = typeof rpc.method === 'string' ? rpc.method : '';
+  const params = (rpc.params && typeof rpc.params === 'object' ? rpc.params : {}) as Record<string, unknown>;
+
+  // Any JSON-RPC notification (method starting with notifications/ or missing id) returns 202 Accepted
+  if (method.startsWith('notifications/') || id === undefined) {
+    return {
+      httpStatus: 202,
+      headers: {},
+      body: null,
+    };
+  }
+
+  if (method === 'initialize') {
+    const sessionId = crypto.randomUUID();
+    store.trackMcpSession(sessionId);
+    const protocolVersion =
+      typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+    const responseBody = {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion,
+        capabilities: {
+          tools: { listChanged: false },
+        },
+        serverInfo: {
+          name: 'GeminiPro MCP Bridge',
+          version: '1.1.0',
+        },
+      },
+    };
+    store.appendLog({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      source,
+      target: 'server',
+      method: 'initialize',
+      status: 'ok',
+      durationMs: Date.now() - started,
+      resultPreview: `Session ${sessionId.slice(0, 8)} initialized (${protocolVersion})`,
+      fullResult: responseBody.result,
+    });
+    return {
+      httpStatus: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': sessionId,
+      },
+      body: responseBody,
+    };
+  }
+
+  if (method === 'ping') {
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id, result: {} },
+    };
+  }
+
+  if (method === 'resources/list') {
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id, result: { resources: [] } },
+    };
+  }
+
+  if (method === 'resources/templates/list') {
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id, result: { resourceTemplates: [] } },
+    };
+  }
+
+  if (method === 'prompts/list') {
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id, result: { prompts: [] } },
+    };
+  }
+
+  if (method === 'tools/list') {
+    const tools = getActiveMcpTools(store.policy);
+    const responseBody = {
+      jsonrpc: '2.0',
+      id,
+      result: { tools },
+    };
+    store.appendLog({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      source,
+      target: 'server',
+      method: 'tools/list',
+      status: 'ok',
+      durationMs: Date.now() - started,
+      resultPreview: `Returned ${tools.length} active MCP tools`,
+      fullResult: { toolNames: tools.map((t) => t.name) },
+    });
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: responseBody,
+    };
+  }
+
+  if (method === 'tools/call') {
+    const toolName = typeof params.name === 'string' ? params.name : '';
+    const toolArgs = (
+      params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
+    ) as Record<string, unknown>;
+
+    const blockedReason = isToolBlockedByPolicy(toolName, toolArgs, store.policy);
+    if (blockedReason) {
+      store.appendLog({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        source,
+        target: store.agent.connected ? 'local-agent' : 'demo-sandbox',
+        method: 'tools/call',
+        toolName,
+        arguments: toolArgs,
+        status: 'blocked',
+        durationMs: Date.now() - started,
+        resultPreview: blockedReason,
+        errorMessage: blockedReason,
+      });
+      return {
+        httpStatus: 200,
+        headers: { 'Content-Type': 'application/json' },
+        body: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: `Blocked by GeminiPro policy: ${blockedReason}` }],
+            isError: true,
+          },
+        },
+      };
+    }
+
+    // Route 1: Connected Real Local CLI Agent
+    if (store.agent.connected && store.agentSocket?.readyState === WebSocket.OPEN) {
+      try {
+        const relayTimeout = Math.min(store.policy.maxCommandTimeoutMs + 10_000, 190_000);
+        const reply = await store.invokeOnLocalAgent(toolName, toolArgs, relayTimeout);
+        const durationMs = reply.durationMs ?? Date.now() - started;
+
+        if (!reply.ok) {
+          const errMsg = reply.error || 'Local CLI tool execution failed.';
+          store.appendLog({
+            id: crypto.randomUUID(),
+            timestamp: new Date().toISOString(),
+            source,
+            target: 'local-agent',
+            method: 'tools/call',
+            toolName,
+            arguments: toolArgs,
+            status: 'error',
+            durationMs,
+            resultPreview: errMsg.slice(0, 180),
+            errorMessage: errMsg,
+          });
+          return {
+            httpStatus: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: `Error: ${errMsg}` }],
+                isError: true,
+              },
+            },
+          };
+        }
+
+        const textOut = reply.result?.text ?? '';
+        store.appendLog({
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source,
+          target: 'local-agent',
+          method: 'tools/call',
+          toolName,
+          arguments: toolArgs,
+          status: 'ok',
+          durationMs,
+          resultPreview: textOut.split('\n').slice(0, 2).join(' ').slice(0, 180),
+          fullResult: textOut,
+          diff: reply.result?.diff,
+          commandOutput: reply.result?.commandOutput,
+        });
+
+        return {
+          httpStatus: 200,
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: textOut }],
+              isError: false,
+            },
+          },
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Relay invocation failed.';
+        store.appendLog({
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source,
+          target: 'local-agent',
+          method: 'tools/call',
+          toolName,
+          arguments: toolArgs,
+          status: 'error',
+          durationMs: Date.now() - started,
+          resultPreview: errMsg.slice(0, 180),
+          errorMessage: errMsg,
+        });
+        return {
+          httpStatus: 200,
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: `Relay error: ${errMsg}` }],
+              isError: true,
+            },
+          },
+        };
+      }
+    }
+
+    // Route 2: Optional Built-in Demo Sandbox when no local CLI is connected
+    if (store.demoSandboxEnabled) {
+      try {
+        const result = store.sandbox.executeTool(toolName, toolArgs, store.policy);
+        const durationMs = Date.now() - started;
+        store.appendLog({
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source,
+          target: 'demo-sandbox',
+          method: 'tools/call',
+          toolName,
+          arguments: toolArgs,
+          status: 'ok',
+          durationMs,
+          resultPreview: result.text.split('\n').slice(0, 2).join(' ').slice(0, 180),
+          fullResult: result.text,
+          diff: result.diff,
+          commandOutput: result.commandOutput,
+        });
+        return {
+          httpStatus: 200,
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: result.text }],
+              isError: false,
+            },
+          },
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Sandbox tool execution error.';
+        store.appendLog({
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source,
+          target: 'demo-sandbox',
+          method: 'tools/call',
+          toolName,
+          arguments: toolArgs,
+          status: 'error',
+          durationMs: Date.now() - started,
+          resultPreview: errMsg.slice(0, 180),
+          errorMessage: errMsg,
+        });
+        return {
+          httpStatus: 200,
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: `Error: ${errMsg}` }],
+              isError: true,
+            },
+          },
+        };
+      }
+    }
+
+    const offlineMsg =
+      'No local GeminiPro CLI is connected. Start `node geminipro.mjs --relay ...` on your computer or enable Demo Sandbox in the console.';
+    store.appendLog({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      source,
+      target: 'local-agent',
+      method: 'tools/call',
+      toolName,
+      arguments: toolArgs,
+      status: 'error',
+      durationMs: Date.now() - started,
+      resultPreview: offlineMsg,
+      errorMessage: offlineMsg,
+    });
+    return {
+      httpStatus: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: offlineMsg }],
+          isError: true,
+        },
+      },
+    };
+  }
+
+  return {
+    httpStatus: 200,
+    headers: { 'Content-Type': 'application/json' },
+    body: {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32601,
+        message: `Method not found: ${method}`,
+      },
+    },
+  };
+}
+
+// -------------------- Express Application --------------------
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+  app.use(express.json({ limit: '2mb' }));
+
+  // Clean JSON syntax error handling (returns JSON-RPC -32700 on /mcp routes)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      if (req.path === '/mcp' || req.path.startsWith('/mcp/')) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error: invalid JSON payload.' },
+        });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    next(err);
+  });
+
+  // ---------- Health Check ----------
+  app.get('/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'geminipro',
+      version: '1.1.0',
+      uptimeSec: Math.floor(process.uptime()),
+      agentConnected: store.agent.connected,
+    });
+  });
+
+  // ---------- Public Auth Status & Login / First-Run Claim ----------
+  app.get('/api/auth/status', (req, res) => {
+    const token = extractBearerToken(req);
+    const status: ConsoleAuthStatus = {
+      mode: consoleAuth.getMode(),
+      authenticated: consoleAuth.verifyBearer(token),
+    };
+    res.json(status);
+  });
+
+  app.post('/api/auth/setup', requireConsoleAuth, (req, res) => {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    try {
+      const sessionToken = consoleAuth.setPasscode(passcode);
+      res.json({ sessionToken, mode: consoleAuth.getMode() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '设置口令失败' });
+    }
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (consoleAuth.isRateLimited(ip)) {
+      res.status(429).json({ error: '失败次数过多，请 5 分钟后再试。' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const sessionToken = consoleAuth.verifyAndCreateSession(passcode, ip);
+    if (!sessionToken) {
+      res.status(401).json({ error: '口令不正确，请重新输入。' });
+      return;
+    }
+    res.json({ sessionToken, mode: consoleAuth.getMode() });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    consoleAuth.revokeSession(extractBearerToken(req));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/disable-lock', requireConsoleAuth, (_req, res) => {
+    try {
+      consoleAuth.disableLock();
+      res.json({ ok: true, mode: consoleAuth.getMode() });
+    } catch (err) {
+      res.status(403).json({ error: err instanceof Error ? err.message : '无法关闭口令锁' });
+    }
+  });
+
+  // ---------- Protected Dashboard API Routes ----------
+  app.get('/api/state', requireConsoleAuth, (req, res) => {
+    res.json(store.getSnapshot(resolvePublicBaseUrl(req)));
+  });
+
+  app.post('/api/token/rotate', requireConsoleAuth, (req, res) => {
+    store.rotateToken();
+    const snapshot = store.getSnapshot(resolvePublicBaseUrl(req));
+    store.broadcastConsole({
+      type: 'token:rotated',
+      token: snapshot.token,
+      mcpUrlPathAuth: snapshot.mcpUrlPathAuth,
+      mcpUrlHeaderAuth: snapshot.mcpUrlHeaderAuth,
+      agent: snapshot.agent,
+    });
+    res.json(snapshot);
+  });
+
+  app.post('/api/agent/disconnect', requireConsoleAuth, (_req, res) => {
+    store.disconnectAgent('Disconnected manually from GeminiPro Console');
+    res.json({ ok: true, agent: store.agent });
+  });
+
+  app.patch('/api/policy', requireConsoleAuth, (req, res) => {
+    const body = req.body as Partial<SecurityPolicy>;
+    const nextPolicy: SecurityPolicy = {
+      readOnly: typeof body.readOnly === 'boolean' ? body.readOnly : store.policy.readOnly,
+      shellMode:
+        body.shellMode === 'disabled' ||
+        body.shellMode === 'allowlist' ||
+        body.shellMode === 'unrestricted'
+          ? body.shellMode
+          : store.policy.shellMode,
+      allowUrlToken:
+        typeof body.allowUrlToken === 'boolean' ? body.allowUrlToken : store.policy.allowUrlToken,
+      allowedCommands: Array.isArray(body.allowedCommands)
+        ? body.allowedCommands
+            .map((c) => String(c).trim())
+            .filter((c) => /^[a-zA-Z0-9._-]+$/.test(c))
+            .slice(0, 60)
+        : store.policy.allowedCommands,
+      deniedPaths: Array.isArray(body.deniedPaths)
+        ? body.deniedPaths
+            .map((p) => String(p).trim())
+            .filter((p) => p.length > 0 && p.length <= 120)
+            .slice(0, 60)
+        : store.policy.deniedPaths,
+      maxCommandTimeoutMs:
+        typeof body.maxCommandTimeoutMs === 'number'
+          ? Math.min(180_000, Math.max(5_000, Math.round(body.maxCommandTimeoutMs)))
+          : store.policy.maxCommandTimeoutMs,
+      maxOutputBytes:
+        typeof body.maxOutputBytes === 'number'
+          ? Math.min(262_144, Math.max(4_096, Math.round(body.maxOutputBytes)))
+          : store.policy.maxOutputBytes,
+    };
+
+    store.policy = nextPolicy;
+    store.syncPolicyToAgent();
+    store.broadcastConsole({ type: 'policy:updated', policy: store.policy });
+    res.json({ policy: store.policy });
+  });
+
+  app.patch('/api/sandbox', requireConsoleAuth, (req, res) => {
+    if (typeof req.body?.enabled === 'boolean') {
+      store.demoSandboxEnabled = req.body.enabled;
+    }
+    if (req.body?.reset === true) {
+      store.sandbox.reset();
+    }
+    store.broadcastConsole({
+      type: 'sandbox:updated',
+      demoSandboxEnabled: store.demoSandboxEnabled,
+    });
+    res.json({ demoSandboxEnabled: store.demoSandboxEnabled });
+  });
+
+  app.delete('/api/logs', requireConsoleAuth, (_req, res) => {
+    store.clearLogs();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/download/cli', requireConsoleAuth, (req, res) => {
+    const urls = store.buildUrlsFromBase(resolvePublicBaseUrl(req));
+    const script = generateLocalCliScript({
+      defaultRelayUrl: urls.wsAgentUrl,
+      defaultToken: store.token,
+      policy: store.policy,
+    });
+    const inlinePreview = req.query.preview === '1';
+    if (inlinePreview) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(script);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="geminipro.mjs"');
+    res.send(script);
+  });
+
+  app.post('/api/inspector/call', requireConsoleAuth, async (req, res) => {
+    const started = Date.now();
+    const rpc = req.body;
+    if (!rpc || typeof rpc !== 'object' || typeof rpc.method !== 'string') {
+      res.status(400).json({ error: 'Valid JSON-RPC 2.0 payload with method is required.' });
+      return;
+    }
+    const result = await handleMcpJsonRpc(rpc as Record<string, unknown>, 'inspector');
+    res.json({
+      httpStatus: result.httpStatus,
+      headers: result.headers,
+      durationMs: Date.now() - started,
+      body: result.body,
+    });
+  });
+
+  // ---------- MCP Streamable HTTP Endpoints (For Gemini Web & External MCP Clients) ----------
+  function verifyMcpRequestToken(req: Request, pathToken?: string): boolean {
+    const bearer = extractBearerToken(req);
+    if (bearer && timingSafeEqualString(bearer, store.token)) {
+      return true;
+    }
+    if (store.policy.allowUrlToken && pathToken && timingSafeEqualString(pathToken, store.token)) {
+      return true;
+    }
+    return false;
+  }
+
+  const handleMcpPost = async (req: Request, res: Response) => {
+    const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
+    if (!verifyMcpRequestToken(req, pathToken)) {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: store.policy.allowUrlToken
+            ? 'Unauthorized: invalid or rotated MCP token.'
+            : 'Unauthorized: URL-path tokens are disabled; send Authorization: Bearer <token>.',
+        },
+      });
+      return;
+    }
+
+    if (!req.body || typeof req.body !== 'object') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Invalid JSON-RPC payload.' },
+      });
+      return;
+    }
+
+    const sendMcpPayload = (status: number, headers: Record<string, string>, body: unknown) => {
+      for (const [k, v] of Object.entries(headers)) {
+        res.setHeader(k, v);
+      }
+      if (status === 202 || body === null) {
+        res.status(status).end();
+        return;
+      }
+      const accept = String(req.headers.accept || '');
+      const wantsSseOnly =
+        accept.includes('text/event-stream') &&
+        !accept.includes('application/json') &&
+        !accept.includes('*/*');
+      if (wantsSseOnly) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.status(status).send(`event: message\ndata: ${JSON.stringify(body)}\n\n`);
+        return;
+      }
+      res.status(status).json(body);
+    };
+
+    if (Array.isArray(req.body)) {
+      if (req.body.length === 0) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Empty JSON-RPC batch.' },
+        });
+        return;
+      }
+      if (req.body.length > 25) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Batch size exceeds limit (max 25 requests).' },
+        });
+        return;
+      }
+      const results = await Promise.all(
+        req.body.map((item) =>
+          item && typeof item === 'object' && !Array.isArray(item)
+            ? handleMcpJsonRpc(item as Record<string, unknown>, 'mcp-http')
+            : Promise.resolve({
+                httpStatus: 200,
+                headers: {} as Record<string, string>,
+                body: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
+              })
+        )
+      );
+      const mergedHeaders = Object.assign({}, ...results.map((r) => r.headers));
+      const bodies = results.filter((r) => r.httpStatus !== 202 && r.body !== null).map((r) => r.body);
+      if (bodies.length === 0) {
+        sendMcpPayload(202, mergedHeaders, null);
+        return;
+      }
+      sendMcpPayload(200, mergedHeaders, bodies);
+      return;
+    }
+
+    const result = await handleMcpJsonRpc(req.body as Record<string, unknown>, 'mcp-http');
+    sendMcpPayload(result.httpStatus, result.headers, result.body);
+  };
+
+  const handleMcpDelete = (req: Request, res: Response) => {
+    const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
+    if (!verifyMcpRequestToken(req, pathToken)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const sid = req.headers['mcp-session-id'];
+    if (typeof sid === 'string') {
+      store.mcpSessions.delete(sid);
+    }
+    res.status(200).json({ ok: true });
+  };
+
+  const handleMcpGet = (req: Request, res: Response) => {
+    const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
+    if (!verifyMcpRequestToken(req, pathToken)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+    res.status(405).json({
+      error: 'Method Not Allowed. GeminiPro uses Streamable HTTP (POST JSON-RPC 2.0).',
+    });
+  };
+
+  const handleMcpOptions = (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, Accept');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    res.status(204).end();
+  };
+
+  app.options('/mcp', handleMcpOptions);
+  app.options('/mcp/:token', handleMcpOptions);
+  app.post('/mcp', handleMcpPost);
+  app.post('/mcp/:token', handleMcpPost);
+  app.delete('/mcp', handleMcpDelete);
+  app.delete('/mcp/:token', handleMcpDelete);
+  app.get('/mcp', handleMcpGet);
+  app.get('/mcp/:token', handleMcpGet);
+
+  // ---------- Vite Dev Middleware / Production Static Assets ----------
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // ---------- HTTP + WebSocket Server on Port 3000 ----------
+  const httpServer = http.createServer(app);
+  const wssAgent = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+  const wssConsole = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+
+    if (url.pathname === '/ws/agent') {
+      const token = url.searchParams.get('token') || '';
+      if (!timingSafeEqualString(token, store.token)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wssAgent.handleUpgrade(req, socket, head, (ws) => {
+        wssAgent.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    if (url.pathname === '/ws/console') {
+      const session = url.searchParams.get('session') || '';
+      if (!consoleAuth.verifyBearer(session)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wssConsole.handleUpgrade(req, socket, head, (ws) => {
+        wssConsole.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  wssAgent.on('connection', (ws) => {
+    if (store.agentSocket && store.agentSocket !== ws) {
+      try {
+        store.agentSocket.close(4000, 'Replaced by newer local CLI connection');
+      } catch {
+        // ignore
+      }
+    }
+    store.agentSocket = ws;
+    const agentId = crypto.randomUUID().slice(0, 8);
+    store.agent = {
+      connected: true,
+      agentId,
+      connectedAt: new Date().toISOString(),
+      lastHeartbeat: new Date().toISOString(),
+    };
+    store.broadcastConsole({ type: 'agent:status', agent: store.agent });
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'agent:hello' && msg.payload && typeof msg.payload === 'object') {
+        const p = msg.payload as Record<string, unknown>;
+        store.agent = {
+          connected: true,
+          agentId,
+          workspaceName: String(p.workspaceName || 'local-workspace'),
+          rootPath: String(p.rootPath || ''),
+          gitBranch: String(p.gitBranch || 'unknown'),
+          platform: String(p.platform || ''),
+          nodeVersion: String(p.nodeVersion || ''),
+          cliVersion: String(p.cliVersion || '1.0.0'),
+          connectedAt: store.agent.connectedAt,
+          lastHeartbeat: new Date().toISOString(),
+          localShellMode:
+            p.localShellMode === 'disabled' ||
+            p.localShellMode === 'allowlist' ||
+            p.localShellMode === 'unrestricted'
+              ? p.localShellMode
+              : store.policy.shellMode,
+        };
+        store.syncPolicyToAgent();
+        store.broadcastConsole({ type: 'agent:status', agent: store.agent });
+        return;
+      }
+
+      if (msg.type === 'agent:heartbeat') {
+        store.agent = {
+          ...store.agent,
+          lastHeartbeat: new Date().toISOString(),
+          gitBranch: typeof msg.gitBranch === 'string' ? msg.gitBranch : store.agent.gitBranch,
+        };
+        store.broadcastConsole({ type: 'agent:status', agent: store.agent });
+        return;
+      }
+
+      if (msg.type === 'tool:result' && typeof msg.callId === 'string') {
+        const pending = store.pendingCalls.get(msg.callId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          store.pendingCalls.delete(msg.callId);
+          pending.resolve({
+            ok: Boolean(msg.ok),
+            durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : undefined,
+            result: msg.result as PendingRpcCall['resolve'] extends (v: infer T) => void
+              ? T extends { result?: infer R }
+                ? R
+                : never
+              : never,
+            error: typeof msg.error === 'string' ? msg.error : undefined,
+          });
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (store.agentSocket === ws) {
+        store.agentSocket = null;
+        store.agent = { connected: false };
+        store.failAllPendingCalls('Local CLI disconnected before returning a response.');
+        store.broadcastConsole({ type: 'agent:status', agent: store.agent });
+      }
+    });
+  });
+
+  wssConsole.on('connection', (ws, req) => {
+    store.consoleSockets.add(ws);
+    const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+    const proto = forwardedProto || 'http';
+    const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.headers.host || `localhost:${PORT}`;
+    ws.send(
+      JSON.stringify({
+        type: 'state:init',
+        snapshot: store.getSnapshot(`${proto}://${host}`),
+      })
+    );
+
+    ws.on('close', () => {
+      store.consoleSockets.delete(ws);
+    });
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[GeminiPro] Server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const shutdown = () => {
+    store.failAllPendingCalls('Server shutting down.');
+    wssAgent.close();
+    wssConsole.close();
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+startServer().catch((err) => {
+  console.error('[GeminiPro] Fatal startup error:', err);
+  process.exit(1);
+});
