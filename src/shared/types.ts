@@ -60,11 +60,20 @@ export interface InvocationLog {
   commandOutput?: CommandOutputPayload;
 }
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
 export interface McpToolSpec {
   name: string;
   category: 'files' | 'patch' | 'git' | 'cli' | 'plan';
   access: 'read' | 'write' | 'cli';
   description: string;
+  annotations: McpToolAnnotations;
   inputSchema: {
     type: 'object';
     properties: Record<string, Record<string, unknown>>;

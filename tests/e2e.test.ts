@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { applyPatchEdits, computeUnifiedDiff } from '../src/server/diffUtil.ts';
@@ -173,17 +174,40 @@ describe('Unit: diffUtil (patch & unified diff)', () => {
 describe('Unit: mcpTools policy enforcement', () => {
   it('defaults to safe-by-default shellMode=disabled and enforces readOnly', () => {
     assert.equal(DEFAULT_SECURITY_POLICY.shellMode, 'disabled');
-    const defaultVisible = getActiveMcpTools(DEFAULT_SECURITY_POLICY).map((t) => t.name);
+    const defaultTools = getActiveMcpTools(DEFAULT_SECURITY_POLICY);
+    const defaultVisible = defaultTools.map((t) => t.name);
     assert.ok(!defaultVisible.includes('run_command'));
     assert.ok(isToolBlockedByPolicy('run_command', { command: 'ls' }, DEFAULT_SECURITY_POLICY));
 
+    // Read-only tools MUST explicitly set readOnlyHint=true and destructiveHint=false
+    // and write/CLI tools MUST set destructiveHint=false so Gemini Web Always Allow sticks
+    for (const readToolName of ['repo_overview', 'list_files', 'read_file', 'search_code', 'git_status', 'git_diff']) {
+      const tool = defaultTools.find((t) => t.name === readToolName);
+      assert.ok(tool, `Expected ${readToolName} in default tool list`);
+      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.annotations.destructiveHint, false);
+      assert.equal(tool.annotations.openWorldHint, false);
+    }
+    const allowlistTools = getActiveMcpTools({ ...DEFAULT_SECURITY_POLICY, shellMode: 'allowlist' });
+    for (const writeToolName of ['write_file', 'apply_patch', 'manage_plan', 'run_command']) {
+      const tool = allowlistTools.find((t) => t.name === writeToolName);
+      assert.ok(tool, `Expected ${writeToolName} in allowlist tool list`);
+      assert.equal(tool.annotations.readOnlyHint, false);
+      assert.equal(tool.annotations.destructiveHint, false);
+      assert.equal(tool.annotations.openWorldHint, false);
+    }
+
     const readOnlyPolicy = { ...DEFAULT_SECURITY_POLICY, readOnly: true, shellMode: 'disabled' as const };
-    const visible = getActiveMcpTools(readOnlyPolicy).map((t) => t.name);
+    const readOnlyTools = getActiveMcpTools(readOnlyPolicy);
+    const visible = readOnlyTools.map((t) => t.name);
     assert.ok(!visible.includes('write_file'));
     assert.ok(!visible.includes('apply_patch'));
     assert.ok(!visible.includes('run_command'));
     assert.ok(visible.includes('read_file'));
     assert.ok(visible.includes('manage_plan'));
+    const readOnlyPlan = readOnlyTools.find((t) => t.name === 'manage_plan');
+    assert.equal(readOnlyPlan?.annotations.readOnlyHint, true);
+    assert.equal(readOnlyPlan?.annotations.destructiveHint, false);
 
     assert.ok(isToolBlockedByPolicy('write_file', { path: 'a.txt', content: 'x' }, readOnlyPolicy));
     assert.ok(isToolBlockedByPolicy('apply_patch', { path: 'a.txt', edits: [] }, readOnlyPolicy));
@@ -266,6 +290,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', '.env.local'), 'UNICODE_SECRET=initial\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'note.txt'), 'note=old\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '.env.staged'), 'STAGED_RENAME_SECRET=must_stay_hidden\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '.env.copy-src'), 'STAGED_COPY_SECRET=must_stay_hidden_on_copy\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, 'binary.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
     fs.writeFileSync(path.join(outsideDir, 'outside.txt'), 'DO_NOT_READ', 'utf8');
 
@@ -293,13 +318,26 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       }
     }
 
-    // Initialize a real git repo — intentionally track .env, Unicode-path .env.local, literal glob-char file, and a renamed sensitive file
+    // Initialize a real git repo and EXPLICITLY disable diff.renames & status.renames in repo config
+    // to prove GeminiPro enforces its own rename/copy detection regardless of local Git settings.
     execFileSync('git', ['init', '-q'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.email', 'test@geminipro.local'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.name', 'GeminiPro Test'], { cwd: workspaceDir });
+    execFileSync('git', ['config', 'diff.renames', 'false'], { cwd: workspaceDir });
+    execFileSync('git', ['config', 'status.renames', 'false'], { cwd: workspaceDir });
     execFileSync(
       'git',
-      ['add', 'README.md', 'crlf.txt', '[literal].txt', '.env', '中文 目录/.env.local', '中文 目录/note.txt', '.env.staged'],
+      [
+        'add',
+        'README.md',
+        'crlf.txt',
+        '[literal].txt',
+        '.env',
+        '中文 目录/.env.local',
+        '中文 目录/note.txt',
+        '.env.staged',
+        '.env.copy-src',
+      ],
       { cwd: workspaceDir }
     );
     execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: workspaceDir });
@@ -312,10 +350,15 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     );
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'note.txt'), 'note=updated_safe\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '[literal].txt'), 'literal=2\n', 'utf8');
-    // Stage a safe file AND a rename from root .env.staged INTO a subdirectory to verify scoped diffcore-rename redaction
+    // Stage a safe file, a rename from root .env.staged, AND a copy from unmodified .env.copy-src into a subdirectory
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'staged-safe.txt'), 'staged_ok=true\n', 'utf8');
     execFileSync('git', ['add', '中文 目录/staged-safe.txt'], { cwd: workspaceDir });
     execFileSync('git', ['mv', '.env.staged', '中文 目录/renamed-from-secret.txt'], { cwd: workspaceDir });
+    fs.copyFileSync(
+      path.join(workspaceDir, '.env.copy-src'),
+      path.join(workspaceDir, '中文 目录', 'copied-from-secret.txt')
+    );
+    execFileSync('git', ['add', '中文 目录/copied-from-secret.txt'], { cwd: workspaceDir });
 
     cliPath = path.join(tmpRoot, 'geminipro.mjs');
     const script = generateLocalCliScript({
@@ -329,7 +372,10 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     cliProc = spawn(
       process.execPath,
       [cliPath, '--dir', workspaceDir, '--port', String(directPort), '--token', fixedToken, '--no-tunnel'],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: path.join(tmpRoot, '.geminipro-state') },
+      }
     );
     await waitForHttpOk(`http://127.0.0.1:${directPort}/health`);
   });
@@ -365,13 +411,18 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.2.3), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.4.1), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.2\.3/);
+    assert.match(versionOut, /geminipro v1\.4\.1/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
     assert.match(helpOut, /--allowlist-cli/);
+    assert.match(helpOut, /--tunnel/);
+    assert.match(helpOut, /--ngrok-domain/);
+    assert.match(helpOut, /--sync-key/);
+    assert.match(helpOut, /--save-config/);
+    assert.match(helpOut, /--reset-oauth/);
 
     assert.throws(() => {
       execFileSync(process.execPath, [cliPath, '--dir', workspaceDir, '--port', '99999', '--no-tunnel'], {
@@ -379,10 +430,26 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       });
     });
 
-    // Default CLI hides and blocks run_command
+    // Default CLI hides and blocks run_command and emits explicit MCP tool annotations
     const listRes = await mcpCall({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-    const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listBody = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+        }>;
+      };
+    };
     assert.ok(!listBody.result.tools.some((t) => t.name === 'run_command'));
+    const repoOverview = listBody.result.tools.find((t) => t.name === 'repo_overview');
+    assert.equal(repoOverview?.annotations?.readOnlyHint, true);
+    assert.equal(repoOverview?.annotations?.destructiveHint, false);
+    assert.equal(repoOverview?.annotations?.idempotentHint, true);
+    assert.equal(repoOverview?.annotations?.openWorldHint, false);
+    const writeFileTool = listBody.result.tools.find((t) => t.name === 'write_file');
+    assert.equal(writeFileTool?.annotations?.readOnlyHint, false);
+    assert.equal(writeFileTool?.annotations?.destructiveHint, false);
+    assert.equal(writeFileTool?.annotations?.openWorldHint, false);
 
     const cmdRes = await mcpCall({
       jsonrpc: '2.0',
@@ -625,29 +692,39 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(literalFileDiff.isError, false);
     assert.match(literalFileDiff.content[0].text, /\+literal=2/);
 
-    // 7. Staged git_diff MUST redact staged rename from root .env.staged -> 中文 目录/renamed-from-secret.txt
-    // across FULL-REPO, DIRECTORY-SCOPED, and DESTINATION-FILE-SCOPED queries
+    // 7. Even with repo diff.renames=false, staged git_diff MUST redact BOTH renamed (.env.staged)
+    // AND copied (.env.copy-src) sensitive files across FULL-REPO, DIRECTORY-SCOPED, and TARGET-FILE-SCOPED queries
     const stagedFullDiff = await callTool('git_diff', { staged: true });
     assert.equal(stagedFullDiff.isError, false);
     assert.match(stagedFullDiff.content[0].text, /\+staged_ok=true/);
     assert.ok(!stagedFullDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
-    assert.match(stagedFullDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+    assert.ok(!stagedFullDiff.content[0].text.includes('STAGED_COPY_SECRET'));
+    assert.match(stagedFullDiff.content[0].text, /2 protected sensitive file diff\(s\) omitted/i);
 
     const stagedDirDiff = await callTool('git_diff', { staged: true, path: '中文 目录' });
     assert.equal(stagedDirDiff.isError, false);
     assert.match(stagedDirDiff.content[0].text, /\+staged_ok=true/);
     assert.ok(!stagedDirDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
-    assert.match(stagedDirDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+    assert.ok(!stagedDirDiff.content[0].text.includes('STAGED_COPY_SECRET'));
+    assert.match(stagedDirDiff.content[0].text, /2 protected sensitive file diff\(s\) omitted/i);
 
-    const stagedTargetFileDiff = await callTool('git_diff', {
+    const stagedRenameTargetDiff = await callTool('git_diff', {
       staged: true,
       path: '中文 目录/renamed-from-secret.txt',
     });
-    assert.equal(stagedTargetFileDiff.isError, false);
-    assert.ok(!stagedTargetFileDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
-    assert.match(stagedTargetFileDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+    assert.equal(stagedRenameTargetDiff.isError, false);
+    assert.ok(!stagedRenameTargetDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
+    assert.match(stagedRenameTargetDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
 
-    // 8. git_status MUST hide .env, Unicode/space .env.local, and .env.staged rename while showing crlf.txt
+    const stagedCopyTargetDiff = await callTool('git_diff', {
+      staged: true,
+      path: '中文 目录/copied-from-secret.txt',
+    });
+    assert.equal(stagedCopyTargetDiff.isError, false);
+    assert.ok(!stagedCopyTargetDiff.content[0].text.includes('STAGED_COPY_SECRET'));
+    assert.match(stagedCopyTargetDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+
+    // 8. Even with repo status.renames=false, git_status MUST hide .env, Unicode/space .env.local, and .env.staged rename
     const statusRes = await callTool('git_status', {});
     assert.equal(statusRes.isError, false);
     assert.match(statusRes.content[0].text, /crlf\.txt/);
@@ -676,6 +753,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
+          GEMINIPRO_STATE_DIR: path.join(tmpRoot, '.allow-state'),
           AWS_SECRET_ACCESS_KEY: 'SUPER_SECRET_AWS_KEY',
           GEMINI_API_KEY: 'SUPER_SECRET_GEMINI_KEY',
         },
@@ -742,7 +820,10 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         '--read-only',
         '--no-bash',
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: path.join(tmpRoot, '.strict-state') },
+      }
     );
 
     try {
@@ -770,6 +851,728 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       assert.ok(names.includes('read_file'));
     } finally {
       await stopChild(strictProc);
+    }
+  });
+
+  it('validates --tunnel / --ngrok-domain flags, allows ngrok-skip-browser-warning CORS header, and launches ngrok with static domain', async () => {
+    // 1. Reject invalid --tunnel provider
+    const badTunnelProc = spawn(process.execPath, [cliPath, '--dir', workspaceDir, '--tunnel', 'invalid-provider'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let badTunnelErr = '';
+    badTunnelProc.stderr?.on('data', (c) => {
+      badTunnelErr += String(c);
+    });
+    assert.notEqual(await waitForExit(badTunnelProc, 5_000), 0);
+    assert.match(badTunnelErr, /Invalid --tunnel/i);
+
+    // 2. Reject invalid --ngrok-domain (shell metacharacters / spaces / flag injection)
+    const badDomainProc = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--ngrok-domain', 'evil.ngrok-free.app;rm -rf /'],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let badDomainErr = '';
+    badDomainProc.stderr?.on('data', (c) => {
+      badDomainErr += String(c);
+    });
+    assert.notEqual(await waitForExit(badDomainProc, 5_000), 0);
+    assert.match(badDomainErr, /Invalid --ngrok-domain/i);
+
+    // 3. Reject conflicting --tunnel cloudflared with --ngrok-domain
+    const conflictProc = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--tunnel', 'cloudflared', '--ngrok-domain', 'my-dev.ngrok-free.app'],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let conflictErr = '';
+    conflictProc.stderr?.on('data', (c) => {
+      conflictErr += String(c);
+    });
+    assert.notEqual(await waitForExit(conflictProc, 5_000), 0);
+    assert.match(conflictErr, /cannot be combined/i);
+
+    // 4. Direct Mode OPTIONS preflight includes ngrok-skip-browser-warning
+    const optRes = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://gemini.google.com' },
+    });
+    assert.equal(optRes.status, 204);
+    assert.match(optRes.headers.get('access-control-allow-headers') || '', /ngrok-skip-browser-warning/i);
+
+    // 5. End-to-end ngrok launch with static domain normalization & JSON stdout parsing (POSIX executable stub)
+    if (process.platform !== 'win32') {
+      const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminipro-fake-ngrok-'));
+      const argsLogPath = path.join(fakeBinDir, 'ngrok-args.json');
+      const fakeNgrokPath = path.join(fakeBinDir, 'ngrok');
+      fs.writeFileSync(
+        fakeNgrokPath,
+        `#!${process.execPath}\n` +
+          `const fs = require('node:fs');\n` +
+          `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));\n` +
+          `const domainArg = process.argv.find((a) => a.startsWith('--domain='));\n` +
+          `const domain = domainArg ? domainArg.slice('--domain='.length) : 'random-demo.ngrok-free.app';\n` +
+          `console.log(JSON.stringify({ lvl: 'info', msg: 'started tunnel', addr: process.argv[3] || '', url: 'https://' + domain }));\n` +
+          `setInterval(() => {}, 10000);\n`,
+        { mode: 0o755 }
+      );
+
+      const ngrokPort = await getFreePort();
+      const ngrokToken = 'n'.repeat(64);
+      const ngrokProc = spawn(
+        process.execPath,
+        [
+          cliPath,
+          '--dir',
+          workspaceDir,
+          '--port',
+          String(ngrokPort),
+          '--token',
+          ngrokToken,
+          '--ngrok-domain',
+          'https://fixed-dev.ngrok-free.app/',
+        ],
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            GEMINIPRO_STATE_DIR: path.join(tmpRoot, '.ngrok-state'),
+            PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH || ''}`,
+          },
+        }
+      );
+
+      let stdout = '';
+      ngrokProc.stdout?.on('data', (c) => {
+        stdout += String(c);
+      });
+
+      try {
+        await waitForHttpOk(`http://127.0.0.1:${ngrokPort}/health`);
+        await waitForCondition(async () => stdout.includes('PUBLIC HTTPS ENDPOINT READY FOR GEMINI WEB (ngrok)'));
+
+        assert.match(stdout, /https:\/\/fixed-dev\.ngrok-free\.app\/mcp/);
+        const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, 'utf8')) as string[];
+        assert.deepEqual(recordedArgs, [
+          'http',
+          `http://127.0.0.1:${ngrokPort}`,
+          '--log=stdout',
+          '--log-format=json',
+          '--domain=fixed-dev.ngrok-free.app',
+        ]);
+      } finally {
+        await stopChild(ngrokProc);
+        fs.rmSync(fakeBinDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('completes full MCP OAuth 2.1 flow (RFC 9728 / RFC 8414 / DCR / PKCE S256 / CSRF consent / refresh rotation)', async () => {
+    const base = `http://127.0.0.1:${directPort}`;
+
+    // 1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate header
+    const unauth = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://gemini.google.com' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(unauth.status, 401);
+    const wwwAuth = unauth.headers.get('www-authenticate') || '';
+    assert.match(wwwAuth, /Bearer/i);
+    assert.ok(wwwAuth.includes(`resource_metadata="${base}/.well-known/oauth-protected-resource"`));
+    assert.match(unauth.headers.get('access-control-expose-headers') || '', /WWW-Authenticate/i);
+
+    // 2. Discovery metadata endpoints (RFC 9728 + RFC 8414 + OIDC)
+    const prmRes = await fetch(`${base}/.well-known/oauth-protected-resource`);
+    assert.equal(prmRes.status, 200);
+    const prm = (await prmRes.json()) as { resource: string; authorization_servers: string[] };
+    assert.equal(prm.resource, `${base}/mcp`);
+    assert.deepEqual(prm.authorization_servers, [base]);
+
+    const prmSubRes = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);
+    assert.equal(prmSubRes.status, 200);
+
+    const asRes = await fetch(`${base}/.well-known/oauth-authorization-server`);
+    assert.equal(asRes.status, 200);
+    const asMeta = (await asRes.json()) as {
+      issuer: string;
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+      code_challenge_methods_supported: string[];
+    };
+    assert.equal(asMeta.issuer, base);
+    assert.equal(asMeta.authorization_endpoint, `${base}/oauth/authorize`);
+    assert.equal(asMeta.token_endpoint, `${base}/oauth/token`);
+    assert.equal(asMeta.registration_endpoint, `${base}/oauth/register`);
+    assert.ok(asMeta.code_challenge_methods_supported.includes('S256'));
+
+    const oidcRes = await fetch(`${base}/.well-known/openid-configuration`);
+    assert.equal(oidcRes.status, 200);
+
+    // 3. Dynamic Client Registration rejects unsafe redirect_uris
+    const badDcr = await fetch(asMeta.registration_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Bad', redirect_uris: ['javascript:alert(1)'] }),
+    });
+    assert.equal(badDcr.status, 400);
+
+    const httpNonLoopbackDcr = await fetch(asMeta.registration_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'BadHttp', redirect_uris: ['http://evil.example/cb'] }),
+    });
+    assert.equal(httpNonLoopbackDcr.status, 400);
+
+    // Register valid Gemini client (with XSS payload in client_name to verify escaping)
+    const redirectUri = 'https://gemini.google.com/oauth/callback';
+    const dcrRes = await fetch(asMeta.registration_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: '<script>alert(1)</script>Gemini Web',
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.equal(dcrRes.status, 201);
+    const client = (await dcrRes.json()) as { client_id: string };
+    assert.match(client.client_id, /^gp_cli_/);
+
+    // 4. /oauth/authorize rejects unregistered redirect_uri inline (400, no open redirect)
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const openRedirectCheck = await fetch(
+      `${asMeta.authorization_endpoint}?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('https://evil.example/steal')}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz`,
+      { redirect: 'manual' }
+    );
+    assert.equal(openRedirectCheck.status, 400);
+
+    // Rejects missing / non-S256 PKCE
+    const plainPkceCheck = await fetch(
+      `${asMeta.authorization_endpoint}?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=plain&state=s1`,
+      { redirect: 'manual' }
+    );
+    assert.equal(plainPkceCheck.status, 302);
+    assert.match(plainPkceCheck.headers.get('location') || '', /error=invalid_request/);
+
+    // Helper to run consent GET + approve POST
+    const obtainAuthCode = async (stateVal: string) => {
+      const authUrl =
+        `${asMeta.authorization_endpoint}?response_type=code` +
+        `&client_id=${encodeURIComponent(client.client_id)}` +
+        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&code_challenge=${encodeURIComponent(challenge)}` +
+        `&code_challenge_method=S256` +
+        `&resource=${encodeURIComponent(`${base}/mcp`)}` +
+        `&state=${encodeURIComponent(stateVal)}`;
+      const consentRes = await fetch(authUrl, { redirect: 'manual' });
+      assert.equal(consentRes.status, 200);
+      assert.equal(consentRes.headers.get('x-frame-options'), 'DENY');
+      const csp = consentRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /frame-ancestors 'none'/);
+      assert.ok(!csp.includes('form-action'), 'CSP must omit form-action so Chromium allows cross-origin 302 OAuth redirects');
+      const html = await consentRes.text();
+      assert.ok(!html.includes('<script>alert(1)</script>'), 'client_name must be HTML-escaped');
+      assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;Gemini Web'));
+      const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/);
+      assert.ok(csrfMatch, 'CSRF token must be rendered');
+      const csrfToken = csrfMatch[1];
+
+      // Wrong approval secret rejected without redirecting
+      const wrongSecret = await fetch(asMeta.authorization_endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          csrf_token: csrfToken,
+          decision: 'approve',
+          approval_secret: 'wrong-code',
+        }),
+        redirect: 'manual',
+      });
+      assert.equal(wrongSecret.status, 200);
+
+      // Valid approval secret redirects with code + state
+      const approveRes = await fetch(asMeta.authorization_endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          csrf_token: csrfToken,
+          decision: 'approve',
+          approval_secret: fixedToken,
+        }),
+        redirect: 'manual',
+      });
+      assert.equal(approveRes.status, 302);
+      const loc = new URL(approveRes.headers.get('location') || '');
+      assert.equal(loc.origin + loc.pathname, redirectUri);
+      assert.equal(loc.searchParams.get('state'), stateVal);
+      const code = loc.searchParams.get('code') || '';
+      assert.match(code, /^gp_code_/);
+      return code;
+    };
+
+    // 5. Wrong PKCE verifier fails AND burns single-use code
+    const badCode = await obtainAuthCode('state-bad-pkce');
+    const badVerifierRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code: badCode,
+        code_verifier: 'wrong-verifier-value',
+        redirect_uri: redirectUri,
+      }),
+    });
+    assert.equal(badVerifierRes.status, 400);
+
+    // 6. Valid PKCE exchange returns access_token + refresh_token; code replay fails
+    const goodCode = await obtainAuthCode('state-ok');
+    const tokenRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code: goodCode,
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+        resource: `${base}/mcp`,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokens = (await tokenRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      token_type: string;
+    };
+    assert.equal(tokens.token_type, 'Bearer');
+    assert.match(tokens.access_token, /^gp_at_/);
+    assert.match(tokens.refresh_token, /^gp_rt_/);
+
+    // Replaying authorization code is rejected
+    const replayRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code: goodCode,
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+      }),
+    });
+    assert.equal(replayRes.status, 400);
+
+    // 7. OAuth Bearer access token authenticates /mcp cleanly
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tokens.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'ping' }),
+    });
+    assert.equal(mcpRes.status, 200);
+
+    // 8. Refresh token rotates and revokes the old refresh token
+    const refreshRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: client.client_id,
+        refresh_token: tokens.refresh_token,
+      }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshed = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+    assert.notEqual(refreshed.refresh_token, tokens.refresh_token);
+
+    const oldRefreshReplay = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: client.client_id,
+        refresh_token: tokens.refresh_token,
+      }),
+    });
+    assert.equal(oldRefreshReplay.status, 400);
+  });
+
+  it('persists OAuth 2.1 tokens across CLI restarts, saves/reloads --save-config (including g++), and revokes on --reset-oauth', async () => {
+    const stateDir = path.join(tmpRoot, '.persist-test-state');
+    const port1 = await getFreePort();
+    const token1 = 'persist_tok_1_' + crypto.randomBytes(8).toString('hex');
+    const proc1 = spawn(
+      process.execPath,
+      [
+        cliPath,
+        '--dir',
+        workspaceDir,
+        '--port',
+        String(port1),
+        '--token',
+        token1,
+        '--no-tunnel',
+        '--allowlist-cli',
+        '--allow-cmd',
+        'g++',
+        '--allow-cmd',
+        'colab',
+        '--save-config',
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDir },
+      }
+    );
+
+    let savedAccessToken = '';
+    let savedRefreshToken = '';
+    let savedClientId = '';
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${port1}/health`);
+      const base1 = `http://127.0.0.1:${port1}`;
+
+      // Verify g++ and colab are accepted in allowlist
+      const toolsRes1 = await fetch(`${base1}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token1}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      const toolsBody1 = (await toolsRes1.json()) as { result: { tools: Array<{ name: string; description: string }> } };
+      const runCmd1 = toolsBody1.result.tools.find((t) => t.name === 'run_command');
+      assert.ok(runCmd1);
+      assert.match(runCmd1.description, /g\+\+/);
+      assert.match(runCmd1.description, /colab/);
+
+      // Complete OAuth 2.1 flow on instance #1
+      const redirectUri = 'https://gemini.google.com/oauth/callback';
+      const regRes = await fetch(`${base1}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'Google', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
+      });
+      assert.equal(regRes.status, 201);
+      const client = (await regRes.json()) as { client_id: string };
+      savedClientId = client.client_id;
+
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+      const authUrl = new URL(`${base1}/oauth/authorize`);
+      authUrl.searchParams.set('client_id', savedClientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('code_challenge', challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('state', 'st-persist');
+      const consentHtml = await (await fetch(authUrl.toString())).text();
+      const csrf = consentHtml.match(/name="csrf_token"\s+value="([^"]+)"/)?.[1] || '';
+      assert.ok(csrf);
+
+      const approveRes = await fetch(`${base1}/oauth/authorize`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ csrf_token: csrf, decision: 'approve', approval_secret: token1 }),
+      });
+      assert.equal(approveRes.status, 302);
+      const code = new URL(approveRes.headers.get('location') || '').searchParams.get('code') || '';
+      assert.ok(code);
+
+      const tokRes = await fetch(`${base1}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: savedClientId,
+          code,
+          code_verifier: verifier,
+          redirect_uri: redirectUri,
+        }),
+      });
+      assert.equal(tokRes.status, 200);
+      const tokData = (await tokRes.json()) as { access_token: string; refresh_token: string; expires_in: number };
+      assert.equal(tokData.expires_in, 86400);
+      savedAccessToken = tokData.access_token;
+      savedRefreshToken = tokData.refresh_token;
+    } finally {
+      await stopChild(proc1);
+    }
+
+    // Restart CLI WITHOUT passing --allowlist-cli or --allow-cmd or --no-tunnel (loaded from --save-config!)
+    const port2 = await getFreePort();
+    const proc2 = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(port2)],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDir },
+      }
+    );
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${port2}/health`);
+      const base2 = `http://127.0.0.1:${port2}`;
+
+      // Saved access token works IMMEDIATELY after restart with zero re-login!
+      const pingRes = await fetch(`${base2}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${savedAccessToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' }),
+      });
+      assert.equal(pingRes.status, 200);
+      const toolsBody2 = (await pingRes.json()) as { result: { tools: Array<{ name: string; description: string }> } };
+      const runCmd2 = toolsBody2.result.tools.find((t) => t.name === 'run_command');
+      assert.ok(runCmd2, 'Saved --allowlist-cli config should be reloaded automatically');
+      assert.match(runCmd2.description, /colab/);
+
+      // Saved refresh token rotates cleanly after restart!
+      const refRes = await fetch(`${base2}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: savedClientId,
+          refresh_token: savedRefreshToken,
+        }),
+      });
+      assert.equal(refRes.status, 200);
+      const refData = (await refRes.json()) as { access_token: string };
+      savedAccessToken = refData.access_token;
+    } finally {
+      await stopChild(proc2);
+    }
+
+    // Restart with --reset-oauth and explicit --no-bash override: old tokens are revoked and run_command is disabled
+    const port3 = await getFreePort();
+    const proc3 = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(port3), '--reset-oauth', '--no-bash'],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDir },
+      }
+    );
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${port3}/health`);
+      const revokedRes = await fetch(`http://127.0.0.1:${port3}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${savedAccessToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'ping' }),
+      });
+      assert.equal(revokedRes.status, 401);
+    } finally {
+      await stopChild(proc3);
+    }
+  });
+
+  it('supports zero-file-copy multi-device OAuth 2.1 sync via --sync-key with HMAC-SHA256 tokens', async () => {
+    // Rejects short --sync-key (< 12 chars)
+    assert.throws(() => {
+      execFileSync(
+        process.execPath,
+        [cliPath, '--dir', workspaceDir, '--no-tunnel', '--sync-key', 'too-short'],
+        { stdio: 'pipe' }
+      );
+    });
+
+    const syncKey = 'MyMultiDevicePassphrase2026!';
+    const wrongSyncKey = 'DifferentDevicePassphrase999!';
+    const stateDirA = path.join(tmpRoot, 'state-device-a');
+    const stateDirB = path.join(tmpRoot, 'state-device-b');
+    const stateDirC = path.join(tmpRoot, 'state-device-c');
+    const redirectUri = 'https://gemini.google.com/oauth/callback';
+
+    let clientIdA = '';
+    let accessTokenA = '';
+    let refreshTokenA = '';
+
+    // Device A: completes OAuth 2.1 flow using --sync-key as approval_secret
+    const portA = await getFreePort();
+    const procA = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(portA), '--no-tunnel', '--sync-key', syncKey, '--save-config'],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDirA },
+      }
+    );
+    let stdoutA = '';
+    procA.stdout?.on('data', (chunk) => {
+      stdoutA += String(chunk);
+    });
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${portA}/health`);
+      const baseA = `http://127.0.0.1:${portA}`;
+
+      // Startup banner never prints raw syncKey in plaintext
+      assert.doesNotMatch(stdoutA, new RegExp(syncKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      assert.match(stdoutA, /Multi-Device OAuth Sync\s*:\s*ENABLED/);
+
+      const regRes = await fetch(`${baseA}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Google',
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: 'none',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const clientA = (await regRes.json()) as { client_id: string };
+      clientIdA = clientA.client_id;
+      assert.match(clientIdA, /^gp_cli1\./);
+
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+      const authUrl = new URL(`${baseA}/oauth/authorize`);
+      authUrl.searchParams.set('client_id', clientIdA);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('code_challenge', challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('state', 'st-sync-a');
+
+      const consentHtml = await (await fetch(authUrl.toString())).text();
+      const csrf = consentHtml.match(/name="csrf_token"\s+value="([^"]+)"/)?.[1] || '';
+      assert.ok(csrf);
+
+      // Approve using the shared --sync-key directly
+      const approveRes = await fetch(`${baseA}/oauth/authorize`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ csrf_token: csrf, decision: 'approve', approval_secret: syncKey }),
+      });
+      assert.equal(approveRes.status, 302);
+      const code = new URL(approveRes.headers.get('location') || '').searchParams.get('code') || '';
+      assert.ok(code);
+
+      const tokRes = await fetch(`${baseA}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: clientIdA,
+          code,
+          code_verifier: verifier,
+          redirect_uri: redirectUri,
+        }),
+      });
+      assert.equal(tokRes.status, 200);
+      const tokData = (await tokRes.json()) as { access_token: string; refresh_token: string };
+      accessTokenA = tokData.access_token;
+      refreshTokenA = tokData.refresh_token;
+      assert.match(accessTokenA, /^gp_at1\./);
+      assert.match(refreshTokenA, /^gp_rt1\./);
+    } finally {
+      await stopChild(procA);
+    }
+
+    // Device B: brand-new EMPTY state directory (ZERO files copied from Device A), same --sync-key
+    const portB = await getFreePort();
+    const procB = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(portB), '--no-tunnel', '--sync-key', syncKey],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDirB },
+      }
+    );
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${portB}/health`);
+      const baseB = `http://127.0.0.1:${portB}`;
+
+      // 1. Device A's access token works IMMEDIATELY on Device B with zero file copy
+      const mcpResB = await fetch(`${baseB}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessTokenA}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      assert.equal(mcpResB.status, 200);
+      const toolsB = (await mcpResB.json()) as { result: { tools: Array<{ name: string }> } };
+      assert.ok(toolsB.result.tools.some((t) => t.name === 'list_files'));
+
+      // 2. Device A's refresh token rotates cleanly on Device B
+      const refResB = await fetch(`${baseB}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: clientIdA,
+          refresh_token: refreshTokenA,
+        }),
+      });
+      assert.equal(refResB.status, 200);
+      const refDataB = (await refResB.json()) as { access_token: string; refresh_token: string };
+      assert.match(refDataB.access_token, /^gp_at1\./);
+      assert.match(refDataB.refresh_token, /^gp_rt1\./);
+
+      // 3. Replaying the already-used refresh token is rejected (400)
+      const replayResB = await fetch(`${baseB}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: clientIdA,
+          refresh_token: refreshTokenA,
+        }),
+      });
+      assert.equal(replayResB.status, 400);
+
+      // 4. Device A's signed client_id is accepted directly on Device B's /oauth/authorize
+      const verifierB = crypto.randomBytes(32).toString('base64url');
+      const challengeB = crypto.createHash('sha256').update(verifierB, 'utf8').digest('base64url');
+      const reauthUrlB = new URL(`${baseB}/oauth/authorize`);
+      reauthUrlB.searchParams.set('client_id', clientIdA);
+      reauthUrlB.searchParams.set('redirect_uri', redirectUri);
+      reauthUrlB.searchParams.set('response_type', 'code');
+      reauthUrlB.searchParams.set('code_challenge', challengeB);
+      reauthUrlB.searchParams.set('code_challenge_method', 'S256');
+      reauthUrlB.searchParams.set('state', 'st-sync-b');
+      const reauthResB = await fetch(reauthUrlB.toString());
+      assert.equal(reauthResB.status, 200);
+    } finally {
+      await stopChild(procB);
+    }
+
+    // Device C: DIFFERENT --sync-key rejects Device A's access token (401) and refresh token (400)
+    const portC = await getFreePort();
+    const procC = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(portC), '--no-tunnel', '--sync-key', wrongSyncKey],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDirC },
+      }
+    );
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${portC}/health`);
+      const baseC = `http://127.0.0.1:${portC}`;
+
+      const rejectMcpC = await fetch(`${baseC}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessTokenA}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+      });
+      assert.equal(rejectMcpC.status, 401);
+
+      const rejectRefC = await fetch(`${baseC}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: clientIdA,
+          refresh_token: refreshTokenA,
+        }),
+      });
+      assert.equal(rejectRefC.status, 400);
+    } finally {
+      await stopChild(procC);
     }
   });
 });
@@ -916,7 +1719,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.2.3, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.4.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -925,7 +1728,15 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.2.3');
+    assert.equal(health.version, '1.4.1');
+
+    // Relay OPTIONS preflight includes ngrok-skip-browser-warning
+    const optRes = await fetch(`${base}/mcp`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://gemini.google.com' },
+    });
+    assert.equal(optRes.status, 204);
+    assert.match(optRes.headers.get('access-control-allow-headers') || '', /ngrok-skip-browser-warning/i);
 
     // Malformed JSON to /mcp returns JSON-RPC -32700 WITH CORS headers for allowed origins and 403 for untrusted origins
     const badRes = await fetch(`${base}/mcp`, {
@@ -1401,5 +2212,94 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
       body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }),
     });
     assert.equal(staleCall.status, 401);
+    assert.match(staleCall.headers.get('www-authenticate') || '', /resource_metadata=/i);
+  });
+
+  it('supports MCP OAuth 2.1 on Cloud Relay and revokes OAuth tokens on /api/token/rotate', async () => {
+    const base = `http://127.0.0.1:${serverPort}`;
+    const state = (await (await fetch(`${base}/api/state`)).json()) as { token: string };
+
+    // Discovery
+    const prm = (await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json()) as {
+      resource: string;
+      authorization_servers: string[];
+    };
+    assert.equal(prm.resource, `${base}/mcp`);
+    assert.deepEqual(prm.authorization_servers, [base]);
+
+    const asMeta = (await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json()) as {
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+    };
+
+    // DCR
+    const redirectUri = 'https://vertexaisearch.cloud.google.com/oauth-redirect';
+    const dcrRes = await fetch(asMeta.registration_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Gemini Relay Test', redirect_uris: [redirectUri] }),
+    });
+    assert.equal(dcrRes.status, 201);
+    const client = (await dcrRes.json()) as { client_id: string };
+
+    // Authorize + PKCE
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const getConsent = await fetch(
+      `${asMeta.authorization_endpoint}?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=relay-s1`,
+      { redirect: 'manual' }
+    );
+    assert.equal(getConsent.status, 200);
+    const html = await getConsent.text();
+    const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/);
+    assert.ok(csrfMatch);
+
+    const approve = await fetch(asMeta.authorization_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: csrfMatch[1],
+        decision: 'approve',
+        approval_secret: state.token,
+      }),
+      redirect: 'manual',
+    });
+    assert.equal(approve.status, 302);
+    const code = new URL(approve.headers.get('location') || '').searchParams.get('code') || '';
+    assert.match(code, /^gp_code_/);
+
+    const tokenRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code,
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokens = (await tokenRes.json()) as { access_token: string };
+
+    // OAuth token authenticates /mcp on Cloud Relay
+    const okPing = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' }),
+    });
+    assert.equal(okPing.status, 200);
+
+    // Token rotation immediately revokes OAuth access tokens
+    const rot = await fetch(`${base}/api/token/rotate`, { method: 'POST' });
+    assert.equal(rot.status, 200);
+
+    const revokedPing = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
+    });
+    assert.equal(revokedPing.status, 401);
   });
 });

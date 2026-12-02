@@ -23,6 +23,7 @@ interface ConnectViewProps {
 }
 
 type CliProfile = 'safe-default' | 'allowlist' | 'free-cli' | 'readonly';
+type LocalTunnelProvider = 'ngrok' | 'cloudflared';
 
 export function ConnectView({
   state,
@@ -34,6 +35,9 @@ export function ConnectView({
 }: ConnectViewProps) {
   const [mode, setMode] = useState<BridgeMode>('local-direct');
   const [cliProfile, setCliProfile] = useState<CliProfile>('safe-default');
+  const [tunnelProvider, setTunnelProvider] = useState<LocalTunnelProvider>('ngrok');
+  const [ngrokDomain, setNgrokDomain] = useState('');
+  const [syncKey, setSyncKey] = useState('');
   const [authStyle, setAuthStyle] = useState<'header' | 'url'>('header');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
@@ -51,10 +55,26 @@ export function ConnectView({
           : '';
 
   const bearerFlag = authStyle === 'header' ? ' --bearer-only' : '';
+  const cleanNgrokDomain = ngrokDomain
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/[^a-zA-Z0-9.-]/g, '');
+
+  const tunnelFlags =
+    tunnelProvider === 'ngrok'
+      ? cleanNgrokDomain
+        ? ` --tunnel ngrok --ngrok-domain ${cleanNgrokDomain}`
+        : ' --tunnel ngrok'
+      : ' --tunnel cloudflared';
+
+  const cleanSyncKey = syncKey.trim().replace(/[\r\n"'`$\\]/g, '');
+  const syncKeyFlag = mode === 'local-direct' && cleanSyncKey.length >= 12 ? ` --sync-key "${cleanSyncKey}"` : '';
+  const saveConfigFlag = mode === 'local-direct' && (cleanNgrokDomain || cleanSyncKey.length >= 12) ? ' --save-config' : '';
 
   const startCommand =
     mode === 'local-direct'
-      ? `node geminipro.mjs --dir .${profileFlags}${bearerFlag}`
+      ? `node geminipro.mjs --dir .${tunnelFlags}${syncKeyFlag}${profileFlags}${bearerFlag}${saveConfigFlag}`
       : `node geminipro.mjs --relay "${state.wsAgentUrl}" --token "${state.token}" --dir .${profileFlags}`;
 
   const handleCopy = (id: string, label: string, text: string) => {
@@ -255,6 +275,61 @@ export function ConnectView({
                   </button>
                 ))}
               </div>
+
+              {mode === 'local-direct' && (
+                <div className="mt-3 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setTunnelProvider('ngrok')}
+                      className={`px-2.5 py-1 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        tunnelProvider === 'ngrok'
+                          ? 'bg-[#172033] text-white border border-[#2D3A4F]'
+                          : 'bg-[#0B0F17] text-[#94A3B8] border border-[#1F2937] hover:text-white'
+                      }`}
+                    >
+                      ngrok（支持固定域名）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTunnelProvider('cloudflared')}
+                      className={`px-2.5 py-1 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        tunnelProvider === 'cloudflared'
+                          ? 'bg-[#172033] text-white border border-[#2D3A4F]'
+                          : 'bg-[#0B0F17] text-[#94A3B8] border border-[#1F2937] hover:text-white'
+                      }`}
+                    >
+                      cloudflared（免注册）
+                    </button>
+                  </div>
+                  {tunnelProvider === 'ngrok' && (
+                    <div className="space-y-1.5">
+                      <input
+                        type="text"
+                        value={ngrokDomain}
+                        onChange={(e) => setNgrokDomain(e.target.value)}
+                        placeholder="可选：填写 ngrok 固定域名（如 xxx.ngrok-free.dev）"
+                        aria-label="ngrok 固定域名"
+                        className="w-full px-2.5 py-1.5 rounded-md bg-[#0B0F17] border border-[#1F2937] focus:border-[#3B82F6] focus:outline-none text-xs font-mono text-[#E6EDF3] placeholder-[#64748B]"
+                      />
+                      <input
+                        type="password"
+                        value={syncKey}
+                        onChange={(e) => setSyncKey(e.target.value)}
+                        placeholder="可选：多设备共享口令（≥12位，多台电脑免拷文件共用授权）"
+                        aria-label="多设备共享口令"
+                        className="w-full px-2.5 py-1.5 rounded-md bg-[#0B0F17] border border-[#1F2937] focus:border-[#3B82F6] focus:outline-none text-xs font-mono text-[#E6EDF3] placeholder-[#64748B]"
+                      />
+                      {(cleanNgrokDomain || cleanSyncKey.length >= 12) && (
+                        <p className="text-[11px] text-[#94A3B8]">
+                          首次附带 <code className="text-[#CBD5E1]">--save-config</code> 保存后，以后只需运行{' '}
+                          <code className="text-[#CBD5E1]">node geminipro.mjs --dir .</code>；多台电脑填同一口令即可免拷贝无缝切换。
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3">
@@ -285,8 +360,10 @@ export function ConnectView({
               <h3 className="text-sm font-semibold text-white">打开「连接到 MCP 服务器」</h3>
               <p className="text-xs text-[#94A3B8] leading-5 mt-1.5">
                 {mode === 'local-direct'
-                  ? '启动后终端会自动拉起 cloudflared 临时隧道并输出本次专属的 https://xxx.trycloudflare.com/mcp 地址，直接填入即可。'
-                  : '将本应用公开部署至 Cloud Run 后，复制下方 HTTPS 地址填入网页版 Gemini，请求会经 WebSocket 实时直达本机。'}
+                  ? tunnelProvider === 'ngrok'
+                    ? '启动后终端会拉起 ngrok 隧道并打印 https://.../mcp 与 OAuth Approval Code。将网址填入 Gemini 点「下一步」，在弹出的授权页输入授权码批准即可。'
+                    : '启动后终端会拉起 cloudflared 隧道并打印 https://.../mcp 与 OAuth Approval Code。将网址填入 Gemini 点「下一步」，在授权页输入授权码批准即可。'
+                  : '将本应用公开部署至 Cloud Run 后，把下方干净的 HTTPS /mcp 地址填入网页版 Gemini，按标准 OAuth 2.1 弹窗批准即可直连本机。'}
               </p>
             </div>
 
@@ -322,7 +399,7 @@ export function ConnectView({
                   {mode === 'local-direct' ? '本地直连认证方式说明' : '云端中继 MCP 接入地址'}
                 </h3>
                 <p className="text-xs text-[#94A3B8] mt-0.5">
-                  标准 Streamable HTTP (2025-03-26) · 推荐优先使用 Header 鉴权避免令牌落入 URL 日志
+                  标准 Streamable HTTP + OAuth 2.1 (RFC 9728 / PKCE S256 / 动态客户端注册)
                 </p>
               </div>
               <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-[#1F2937]">
@@ -335,7 +412,7 @@ export function ConnectView({
                       : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
-                  Header 令牌（更安全）
+                  OAuth 2.1（推荐）
                 </button>
                 <button
                   type="button"
@@ -347,7 +424,7 @@ export function ConnectView({
                       : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
-                  URL 路径令牌（一步粘贴）
+                  URL 路径令牌（兼容）
                 </button>
               </div>
             </div>
@@ -356,26 +433,45 @@ export function ConnectView({
               <div className="space-y-3 text-xs text-[#CBD5E1]">
                 <div className="rounded-lg border border-[#1F2937] bg-[#0B0F17] p-3.5 space-y-2">
                   <div className="text-[#94A3B8]">
-                    运行 <code className="text-[#E6EDF3]">node geminipro.mjs --dir .</code> 后，每次启动都会在本地生成全新 256-bit 随机令牌：
+                    {effectiveAuthStyle === 'header'
+                      ? '在网页版 Gemini 直接填入下方干净的 MCP 网址（无需展开「其他设置」），点「下一步」后在授权页输入终端打印的 OAuth Approval Code：'
+                      : '仅适用于不支持 OAuth 的旧客户端（需去掉启动参数中的 --bearer-only）：'}
                   </div>
                   {effectiveAuthStyle === 'header' ? (
                     <div className="font-mono space-y-1.5 text-[#E6EDF3]">
-                      <div>MCP 网址：https://&lt;随机子域&gt;.trycloudflare.com/mcp</div>
+                      <div>
+                        MCP 网址：
+                        {tunnelProvider === 'ngrok'
+                          ? `https://${cleanNgrokDomain || '<你的固定域名>.ngrok-free.app'}/mcp`
+                          : 'https://<随机子域>.trycloudflare.com/mcp'}
+                      </div>
                       <div className="text-[#93C5FD]">
-                        请求头（其他设置）：Authorization: Bearer &lt;终端打印的随机令牌&gt;
+                        授权确认：弹出 OAuth 2.1 授权页 → 输入终端 OAuth Approval Code → 点击批准
                       </div>
                     </div>
                   ) : (
                     <div className="font-mono text-[#E6EDF3]">
-                      一步粘贴网址：https://&lt;随机子域&gt;.trycloudflare.com/mcp/&lt;终端打印的随机令牌&gt;
+                      一步粘贴网址：
+                      {tunnelProvider === 'ngrok'
+                        ? `https://${cleanNgrokDomain || '<你的固定域名>.ngrok-free.app'}/mcp/<令牌>`
+                        : 'https://<随机子域>.trycloudflare.com/mcp/<终端打印的随机令牌>'}
                     </div>
                   )}
                 </div>
-                <div className="text-[#94A3B8] leading-5">
-                  未安装 <code className="text-[#CBD5E1]">cloudflared</code>？一行即可安装：
-                  macOS <code className="text-[#CBD5E1]">brew install cloudflared</code> ·
-                  Windows <code className="text-[#CBD5E1]">winget install Cloudflare.cloudflared</code>。若不想装任何隧道工具，切到「云端 WebSocket 中继」即可。
-                </div>
+                {tunnelProvider === 'ngrok' ? (
+                  <div className="text-[#94A3B8] leading-5">
+                    首次使用 <code className="text-[#CBD5E1]">ngrok</code>：
+                    macOS <code className="text-[#CBD5E1]">brew install ngrok/ngrok/ngrok</code> ·
+                    Windows <code className="text-[#CBD5E1]">winget install ngrok.ngrok</code>，再执行一次{' '}
+                    <code className="text-[#CBD5E1]">ngrok config add-authtoken &lt;TOKEN&gt;</code> 即可。
+                  </div>
+                ) : (
+                  <div className="text-[#94A3B8] leading-5">
+                    未安装 <code className="text-[#CBD5E1]">cloudflared</code>？一行即可安装：
+                    macOS <code className="text-[#CBD5E1]">brew install cloudflared</code> ·
+                    Windows <code className="text-[#CBD5E1]">winget install Cloudflare.cloudflared</code>。若已安装 ngrok，默认也会自动回退使用。
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-3">

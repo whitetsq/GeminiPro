@@ -8,9 +8,19 @@ export const DEFAULT_ALLOWED_COMMANDS = [
   'node',
   'python',
   'python3',
+  'pip',
+  'pip3',
   'pytest',
   'uv',
   'git',
+  'cmake',
+  'ctest',
+  'ninja',
+  'make',
+  'g++',
+  'gcc',
+  'clang',
+  'clang++',
   'cargo',
   'go',
   'tsc',
@@ -45,6 +55,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'read',
     description:
       'Inspect the local workspace root: returns directory tree overview, language counts, current Git branch, and AGENTS.md / README.md context.',
+    annotations: {
+      title: 'Repository Overview',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -62,6 +79,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'read',
     description:
       'List files and subdirectories inside the authorized workspace root (skips node_modules, .git, dist, and denied paths).',
+    annotations: {
+      title: 'List Workspace Files',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -83,6 +107,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'read',
     description:
       'Read a text file inside the authorized workspace with 1-indexed line numbers. Supports line ranges for large files.',
+    annotations: {
+      title: 'Read Workspace File',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -109,6 +140,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'read',
     description:
       'Search code across the workspace using a plain text query or regular expression. Returns matching file paths, line numbers, and excerpts.',
+    annotations: {
+      title: 'Search Codebase',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,6 +177,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'write',
     description:
       'Create a new file or overwrite an existing file inside the authorized workspace. Returns a unified diff summary.',
+    annotations: {
+      title: 'Write Workspace File',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -164,6 +209,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'write',
     description:
       'Apply guarded exact search-and-replace edits to a file. Fails safely without modifying the file if oldText is missing or ambiguous.',
+    annotations: {
+      title: 'Apply File Patch',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -211,6 +263,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     category: 'git',
     access: 'read',
     description: 'Inspect current Git branch, staged files, modified files, and untracked files.',
+    annotations: {
+      title: 'Git Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -222,6 +281,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     category: 'git',
     access: 'read',
     description: 'Inspect Git diff for the workspace or a specific file (unstaged or staged).',
+    annotations: {
+      title: 'Git Diff',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -243,6 +309,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'cli',
     description:
       'Run a local CLI command inside the workspace root (governed by active policy: allowlist, unrestricted local CLI, or disabled). Returns exit code, stdout, and stderr.',
+    annotations: {
+      title: 'Run Local CLI Command',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -265,6 +338,13 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     access: 'write',
     description:
       'Read or update .geminipro/plan.md to persist task checklists and handoff notes across long web Gemini sessions.',
+    annotations: {
+      title: 'Manage Workspace Plan',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -297,6 +377,7 @@ export function getActiveMcpTools(policy: SecurityPolicy) {
     return true;
   }).map((tool) => {
     let description = tool.description;
+    let annotations = { ...tool.annotations };
     if (tool.name === 'run_command') {
       if (policy.shellMode === 'allowlist') {
         description += ` Allowed executables: ${policy.allowedCommands.join(', ')}.`;
@@ -306,11 +387,19 @@ export function getActiveMcpTools(policy: SecurityPolicy) {
     }
     if (tool.name === 'manage_plan' && policy.readOnly) {
       description = 'Read .geminipro/plan.md (workspace is currently in read-only mode).';
+      annotations = {
+        title: 'Read Workspace Plan',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      };
     }
     return {
       name: tool.name,
       description,
       inputSchema: tool.inputSchema,
+      annotations,
     };
   });
 }

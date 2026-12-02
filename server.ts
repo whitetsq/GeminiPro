@@ -19,6 +19,7 @@ import {
 } from './src/server/mcpTools.ts';
 import { DemoSandboxWorkspace } from './src/server/demoSandbox.ts';
 import { generateLocalCliScript } from './src/server/cliGenerator.ts';
+import { McpOAuthProvider } from './src/server/mcpOAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -145,6 +146,14 @@ class ConsoleAuthManager {
     const sessionToken = crypto.randomBytes(32).toString('hex');
     this.addSession(sessionToken);
     return sessionToken;
+  }
+
+  verifyPasscodeOnly(passcode: string): boolean {
+    if (!this.claimedHash) return false;
+    const trimmed = passcode.trim();
+    if (!trimmed) return false;
+    const check = hashPasscode(trimmed, this.claimedHash.saltHex);
+    return timingSafeEqualString(check.hashHex, this.claimedHash.hashHex);
   }
 
   verifyBearer(token: string | null | undefined): boolean {
@@ -430,7 +439,7 @@ async function handleMcpJsonRpc(
         },
         serverInfo: {
           name: 'GeminiPro MCP Bridge',
-          version: '1.2.3',
+          version: '1.2.4',
         },
       },
     };
@@ -815,11 +824,14 @@ async function startServer() {
     if (req.headers.origin) {
       res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
     }
   }
 
+  const oauthProvider = new McpOAuthProvider();
+
   app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
   // Clean JSON syntax & payload error handling (applies MCP Origin/CORS checks before returning JSON-RPC errors)
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -863,7 +875,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.2.3',
+      version: '1.4.1',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
@@ -931,6 +943,7 @@ async function startServer() {
 
   app.post('/api/token/rotate', requireConsoleAuth, (req, res) => {
     store.rotateToken();
+    oauthProvider.revokeAllTokens();
     const snapshot = store.getSnapshot(resolvePublicBaseUrl(req));
     store.broadcastConsole({
       type: 'token:rotated',
@@ -1040,10 +1053,143 @@ async function startServer() {
     });
   });
 
+  // ---------- MCP OAuth 2.1 Authorization Server (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256) ----------
+  const applyOAuthDiscoveryCors = (res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, ngrok-skip-browser-warning');
+    res.setHeader('Cache-Control', 'no-store');
+  };
+
+  const handleProtectedResourceMeta = (req: Request, res: Response) => {
+    applyOAuthDiscoveryCors(res);
+    res.json(oauthProvider.getProtectedResourceMetadata(resolvePublicBaseUrl(req)));
+  };
+
+  const handleAuthServerMeta = (req: Request, res: Response) => {
+    applyOAuthDiscoveryCors(res);
+    res.json(oauthProvider.getAuthorizationServerMetadata(resolvePublicBaseUrl(req)));
+  };
+
+  const handleDiscoveryOptions = (_req: Request, res: Response) => {
+    applyOAuthDiscoveryCors(res);
+    res.status(204).end();
+  };
+
+  app.options('/.well-known/oauth-protected-resource', handleDiscoveryOptions);
+  app.options('/.well-known/oauth-protected-resource/mcp', handleDiscoveryOptions);
+  app.options('/.well-known/oauth-authorization-server', handleDiscoveryOptions);
+  app.options('/.well-known/openid-configuration', handleDiscoveryOptions);
+
+  app.get('/.well-known/oauth-protected-resource', handleProtectedResourceMeta);
+  app.get('/.well-known/oauth-protected-resource/mcp', handleProtectedResourceMeta);
+  app.get('/.well-known/oauth-authorization-server', handleAuthServerMeta);
+  app.get('/.well-known/openid-configuration', handleAuthServerMeta);
+
+  const handleOAuthApiOptions = (req: Request, res: Response) => {
+    if (!isAllowedMcpOrigin(req)) {
+      res.status(403).end();
+      return;
+    }
+    applyMcpCorsHeaders(req, res);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, ngrok-skip-browser-warning'
+    );
+    res.status(204).end();
+  };
+
+  app.options('/oauth/register', handleOAuthApiOptions);
+  app.options('/oauth/token', handleOAuthApiOptions);
+
+  app.post('/oauth/register', (req, res) => {
+    if (!isAllowedMcpOrigin(req)) {
+      res.status(403).json({ error: 'invalid_request', error_description: 'Origin not permitted.' });
+      return;
+    }
+    applyMcpCorsHeaders(req, res);
+    const result = oauthProvider.registerClient(req.body);
+    for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+    res.status(result.status).send(result.body);
+  });
+
+  const getOAuthConsentContext = () => ({
+    serviceTitle: 'GeminiPro Cloud Relay',
+    workspaceLabel: store.agent.connected
+      ? `${store.agent.workspaceName} (${store.agent.gitBranch})`
+      : '云端中继（等待本地 CLI 接入）',
+    policySummary: `${store.policy.readOnly ? '只读' : '可写'} · ${
+      store.policy.shellMode === 'disabled'
+        ? '终端已关闭'
+        : store.policy.shellMode === 'allowlist'
+          ? '白名单命令'
+          : '自由 CLI'
+    }`,
+    secretLabel: consoleAuth.isLocked() ? '管理员口令或 MCP 访问令牌' : 'MCP 访问令牌',
+    secretHint: consoleAuth.isLocked()
+      ? '输入控制台管理员口令，或控制台首页生成的 MCP 访问令牌以批准连接。'
+      : '输入控制台首页显示的 MCP 访问令牌以批准连接。',
+  });
+
+  app.get('/oauth/authorize', (req, res) => {
+    const query: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(req.query)) {
+      query[k] = typeof v === 'string' ? v : undefined;
+    }
+    const result = oauthProvider.handleAuthorizeGet(
+      query,
+      resolvePublicBaseUrl(req),
+      getOAuthConsentContext()
+    );
+    for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+    res.status(result.status).send(result.body);
+  });
+
+  app.post('/oauth/authorize', (req, res) => {
+    const bodyObj: Record<string, string | undefined> = {};
+    if (req.body && typeof req.body === 'object') {
+      for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+        bodyObj[k] = typeof v === 'string' ? v : undefined;
+      }
+    }
+    const result = oauthProvider.handleAuthorizePost(
+      bodyObj,
+      req.ip || 'unknown',
+      (secret) =>
+        timingSafeEqualString(secret, store.token) ||
+        (consoleAuth.isLocked() && consoleAuth.verifyPasscodeOnly(secret)),
+      getOAuthConsentContext()
+    );
+    for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+    res.status(result.status).send(result.body);
+  });
+
+  app.post('/oauth/token', (req, res) => {
+    if (!isAllowedMcpOrigin(req)) {
+      res.status(403).json({ error: 'invalid_request', error_description: 'Origin not permitted.' });
+      return;
+    }
+    applyMcpCorsHeaders(req, res);
+    const bodyObj: Record<string, string | undefined> = {};
+    if (req.body && typeof req.body === 'object') {
+      for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+        bodyObj[k] = typeof v === 'string' ? v : undefined;
+      }
+    }
+    const result = oauthProvider.handleTokenPost(
+      bodyObj,
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      resolvePublicBaseUrl(req)
+    );
+    for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+    res.status(result.status).send(result.body);
+  });
+
   // ---------- MCP Streamable HTTP Endpoints (For Gemini Web & External MCP Clients) ----------
   function verifyMcpRequestToken(req: Request, pathToken?: string): boolean {
     const bearer = extractBearerToken(req);
-    if (bearer && timingSafeEqualString(bearer, store.token)) {
+    if (bearer && (timingSafeEqualString(bearer, store.token) || oauthProvider.verifyAccessToken(bearer))) {
       return true;
     }
     if (store.policy.allowUrlToken && pathToken && timingSafeEqualString(pathToken, store.token)) {
@@ -1065,14 +1211,15 @@ async function startServer() {
 
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
+      res.setHeader('WWW-Authenticate', oauthProvider.getWwwAuthenticateHeader(resolvePublicBaseUrl(req)));
       res.status(401).json({
         jsonrpc: '2.0',
         id: null,
         error: {
           code: -32001,
           message: store.policy.allowUrlToken
-            ? 'Unauthorized: invalid or rotated MCP token.'
-            : 'Unauthorized: URL-path tokens are disabled; send Authorization: Bearer <token>.',
+            ? 'Unauthorized: invalid or rotated MCP token. Complete OAuth 2.1 flow or send Authorization: Bearer <token>.'
+            : 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.',
         },
       });
       return;
@@ -1177,6 +1324,7 @@ async function startServer() {
     applyMcpCorsHeaders(req, res);
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
+      res.setHeader('WWW-Authenticate', oauthProvider.getWwwAuthenticateHeader(resolvePublicBaseUrl(req)));
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -1201,6 +1349,7 @@ async function startServer() {
     applyMcpCorsHeaders(req, res);
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
+      res.setHeader('WWW-Authenticate', oauthProvider.getWwwAuthenticateHeader(resolvePublicBaseUrl(req)));
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -1222,7 +1371,10 @@ async function startServer() {
     }
     applyMcpCorsHeaders(req, res);
     res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, Accept');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Mcp-Session-Id, Accept, ngrok-skip-browser-warning'
+    );
     res.status(204).end();
   };
 

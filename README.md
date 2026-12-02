@@ -5,18 +5,18 @@
 ## 核心特性
 
 - **双模式接入，开箱即用**
-  - **本地直连（独立隧道）**：单文件零依赖脚本 `geminipro.mjs`，本地启动 Streamable HTTP 服务并自动拉起 `cloudflared` 临时 HTTPS 隧道，无需部署任何服务器。
+  - **本地直连（独立隧道）**：单文件零依赖脚本 `geminipro.mjs`，本地启动 Streamable HTTP 服务并自动拉起 `ngrok`（支持免费固定域名，重启不换地址）或 `cloudflared`（免注册临时隧道），无需部署任何服务器。
   - **云端 WebSocket 中继**：将控制台部署至 Cloud Run / Railway / 任意 VPS 后，本机 CLI 通过出站 WebSocket 接入，无需本地安装隧道工具。
 - **单文件零依赖本地 CLI**：仅依赖 Node.js 20+ 原生标准库，无需 `npm install`，源码可在控制台一键预览审计。
 - **10 个开箱即用的 MCP 工具**：覆盖目录概览、文件读取、代码搜索、文件写入、精准补丁（CRLF 兼容）、Git 状态与 Diff、受控终端命令与任务计划持久化。
 - **实时控制台与自检工具**：实时监控调用流、查看红绿 Unified Diff、一键执行 MCP 协议全链路自检（内置演练沙箱仅限控制台自检，绝不静默接管外部 `/mcp` 请求）。
-- **纵深安全边界**：生产模式强制校验管理员口令、本地启动参数作为不可突破权限上限、默认关闭远程终端、全仓 `git_diff` / `git_status` 敏感文件过滤、MCP 会话生命周期校验（注销后返回 `404`）与 `Origin` 防护。
+- **纵深安全边界与标准 MCP OAuth 2.1**：内置 RFC 9728 / RFC 8414 自动发现、RFC 7591 动态客户端注册、强制 PKCE (S256) 与防 CSRF 浏览器授权确认页（直连网页版 Gemini 无需把令牌放入 URL）；生产模式强制校验管理员口令、本地启动参数作为不可突破权限上限、默认关闭远程终端、全仓 `git_diff` / `git_status` 敏感文件过滤、MCP 会话生命周期校验（注销后返回 `404`）与 `Origin` 防护。
 
 ## 架构概览
 
 ```text
 模式 1：本地直连（独立隧道）
-  网页版 Gemini ──(HTTPS Streamable HTTP)──▶ cloudflared ──▶ 127.0.0.1:3847 (geminipro.mjs) ──▶ 本地工作区
+  网页版 Gemini ──(HTTPS Streamable HTTP)──▶ ngrok / cloudflared ──▶ 127.0.0.1:3847 (geminipro.mjs) ──▶ 本地工作区
 
 模式 2：云端 WebSocket 中继
   网页版 Gemini ──(HTTPS POST /mcp)──▶ GeminiPro Server ◀──(出站 WSS /ws/agent)── geminipro.mjs ──▶ 本地工作区
@@ -29,7 +29,7 @@
 ### 环境要求
 
 - Node.js `>= 20.0.0`（使用云端 WebSocket 中继模式建议 Node.js `>= 22`，具备原生全局 `WebSocket`）
-- 可选：`cloudflared`（仅「本地直连」自动拉起公网临时隧道时需要）
+- 可选：`ngrok`（推荐，免费版支持绑定固定域名，重启不换 MCP 地址）或 `cloudflared`（免注册临时隧道）
 
 ### 1. 启动控制台（本地开发）
 
@@ -45,7 +45,10 @@ npm run dev
 在目标代码仓库根目录执行：
 
 ```bash
-# 安全默认模式（文件可读写 + 精准补丁 + Git Diff，默认关闭远程终端，仅 Header 鉴权）
+# 方式 A：ngrok 固定域名模式（推荐，重启不换地址；附加 --token 可同时固定 Bearer 密钥）
+node geminipro.mjs --dir . --tunnel ngrok --ngrok-domain your-name.ngrok-free.app --bearer-only
+
+# 方式 B：免注册临时隧道（自动检测 cloudflared / ngrok，默认关闭远程终端，仅 Header 鉴权）
 node geminipro.mjs --dir . --bearer-only
 
 # 显式开启白名单终端命令（仅可信仓库建议开启）
@@ -58,7 +61,7 @@ node geminipro.mjs --dir . --read-only --no-bash --bearer-only
 node geminipro.mjs --dir . --allow-all-cli --bearer-only
 ```
 
-终端启动后会打印临时公网地址与一次性 256-bit Bearer 令牌。在网页版 Gemini 打开「连接到 MCP 服务器」，填入地址与请求头即可协作；按 `Ctrl+C` 停止脚本后，隧道与令牌立即失效。
+终端启动后会打印公网 HTTPS 地址（`https://.../mcp`）与 **OAuth Approval Code**。在网页版 Gemini 打开「连接到 MCP 服务器」，直接粘贴干净的 `https://.../mcp` 点击「下一步」，在弹出的本地授权确认页输入终端里的 `OAuth Approval Code` 点击批准即可完成连接；使用 `--ngrok-domain` 绑定免费固定域名后，下次重启无需再修改 Gemini 中的 MCP 网址。按 `Ctrl+C` 停止脚本后，隧道与令牌立即失效。
 
 ### 3. 云端 WebSocket 中继模式（公网生产部署）
 
@@ -97,19 +100,21 @@ node geminipro.mjs --relay "wss://your-domain.com/ws/agent" --token "<TOKEN>" --
 ```text
 node geminipro.mjs [options]
 
-  --dir <path>         授权工作区根目录（默认：当前目录）
-  --port <port>        本地直连服务端口（默认：3847，冲突时自动递增）
-  --token <token>      自定义访问令牌（默认：每次启动随机生成 256-bit 令牌）
-  --relay <wss-url>    启用云端 WebSocket 中继模式
-  --no-tunnel          本地直连模式下不自动启动 cloudflared
-  --read-only          只读模式（本机硬上限，云端策略不可覆盖放宽）
-  --no-bash            禁用 run_command（默认，本机硬上限）
-  --allowlist-cli      显式启用白名单本地 CLI（本机上限为白名单）
-  --allow-cmd <name>   向本机白名单追加单个可执行程序名（可重复）
-  --allow-all-cli      放开工作区内的完整本地 CLI 命令执行（仅可信仓库或容器环境使用）
-  --bearer-only        仅接受 Authorization: Bearer <token>，拒绝 URL 路径令牌
-  -v, --version        显示版本号
-  -h, --help           显示帮助信息
+  --dir <path>              授权工作区根目录（默认：当前目录）
+  --port <port>             本地直连服务端口（默认：3847，冲突时自动递增）
+  --token <token>           自定义访问令牌（默认：每次启动随机生成 256-bit 令牌）
+  --relay <wss-url>         启用云端 WebSocket 中继模式
+  --tunnel <provider>       本地直连隧道：auto | ngrok | cloudflared | none（默认：auto）
+  --ngrok-domain <domain>   绑定 ngrok 固定域名（自动选用 ngrok，如 xxx.ngrok-free.app）
+  --no-tunnel               等同于 --tunnel none，不自动启动任何隧道
+  --read-only               只读模式（本机硬上限，云端策略不可覆盖放宽）
+  --no-bash                 禁用 run_command（默认，本机硬上限）
+  --allowlist-cli           显式启用白名单本地 CLI（本机上限为白名单）
+  --allow-cmd <name>        向本机白名单追加单个可执行程序名（可重复）
+  --allow-all-cli           放开工作区内的完整本地 CLI 命令执行（仅可信仓库或容器环境使用）
+  --bearer-only             仅接受 Authorization: Bearer <token>，拒绝 URL 路径令牌
+  -v, --version             显示版本号
+  -h, --help                显示帮助信息
 ```
 
 ## 安全模型与已知边界

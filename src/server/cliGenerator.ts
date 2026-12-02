@@ -13,6 +13,7 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
       name: t.name,
       access: t.access,
       description: t.description,
+      annotations: t.annotations,
       inputSchema: t.inputSchema,
     })),
     null,
@@ -30,25 +31,36 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  *   1) Local Direct Mode (default, standalone tunnel):
  *        node geminipro.mjs --dir .
  *      Starts a local Streamable HTTP MCP server on 127.0.0.1:3847 and auto-launches
- *      a Cloudflare Quick Tunnel (cloudflared) to print a ready-to-paste https://.../mcp URL.
+ *      cloudflared or ngrok to print a ready-to-paste https://.../mcp URL.
+ *
+ *      With ngrok free static domain (URL stays fixed across restarts):
+ *        node geminipro.mjs --dir . --tunnel ngrok --ngrok-domain your-name.ngrok-free.app --bearer-only
  *
  *   2) Cloud Relay Mode (zero local tunnel required when GeminiPro server is deployed publicly):
  *        node geminipro.mjs --relay ${options.defaultRelayUrl} --token <TOKEN> --dir .
  *
  * Useful Flags:
- *   --dir <path>           Workspace root directory (default: current working directory)
- *   --port <number>        Local HTTP port in direct mode (default: 3847, auto-increments if busy)
- *   --token <secret>       Use a fixed token (default: fresh random 256-bit token per run in direct mode)
- *   --relay <wss-url>      Connect outbound WebSocket to GeminiPro Cloud Relay
- *   --no-tunnel            Skip launching cloudflared in local direct mode
- *   --read-only            Disable file writes & patches (hard local ceiling)
- *   --no-bash              Disable run_command completely (default, hard local ceiling)
- *   --allowlist-cli        Enable allowlist-only local CLI commands (ceiling: allowlist)
- *   --allow-cmd <name>     Add an executable name to the local CLI allowlist (repeatable)
- *   --allow-all-cli        Allow running arbitrary local CLI commands inside workspace root
- *   --bearer-only          Require Authorization: Bearer <token> header (reject URL-path token)
- *   --version              Print CLI version
- *   --help                 Show usage help
+ *   --dir <path>              Workspace root directory (default: current working directory)
+ *   --port <number>           Local HTTP port in direct mode (default: 3847, auto-increments if busy)
+ *   --token <secret>          Use a fixed token (default: fresh random 256-bit token per run in direct mode)
+ *   --relay <wss-url>         Connect outbound WebSocket to GeminiPro Cloud Relay
+ *   --tunnel <provider>       Tunnel in direct mode: auto | ngrok | cloudflared | none (default: auto)
+ *   --ngrok-domain <domain>   Bind an ngrok static domain (auto-selects --tunnel ngrok)
+ *   --no-tunnel               Alias for --tunnel none (skip auto-launching any tunnel)
+ *   --read-only               Disable file writes & patches (hard local ceiling)
+ *   --no-bash                 Disable run_command completely (default, hard local ceiling)
+ *   --allowlist-cli           Enable allowlist-only local CLI commands (ceiling: allowlist)
+ *   --allow-cmd <name>        Add an executable name to the local CLI allowlist (repeatable)
+ *   --allow-all-cli           Allow running arbitrary local CLI commands inside workspace root
+ *   --bearer-only             Require Authorization: Bearer <token> header (reject URL-path token)
+ *   --save-config             Save current tunnel/policy/sync-key flags to ~/.geminipro/config.json
+ *   --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
+ *   --reset-config            Delete saved defaults (~/.geminipro/config.json)
+ *   --sync-key <passphrase>   Shared passphrase (>=12 chars) for zero-file-copy multi-device OAuth 2.1 sync
+ *   --ephemeral-oauth         Keep OAuth 2.1 clients/tokens in memory only (do not persist across restarts)
+ *   --reset-oauth             Revoke all persisted OAuth 2.1 clients/tokens (~/.geminipro/oauth-state.json)
+ *   --version                 Print CLI version
+ *   --help                    Show usage help
  */
 
 import http from 'node:http';
@@ -58,11 +70,13 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.2.3';
+const CLI_VERSION = '1.4.1';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
+const ALLOWED_CMD_NAME_RE = /^[a-zA-Z0-9._+-]+$/;
 const SAFE_ENV_KEYS = [
   'PATH',
+  'PATHEXT',
   'HOME',
   'USERPROFILE',
   'APPDATA',
@@ -77,12 +91,23 @@ const SAFE_ENV_KEYS = [
   'SHELL',
   'ComSpec',
   'SystemRoot',
+  'SystemDrive',
   'WINDIR',
+  'ProgramFiles',
+  'ProgramFiles(x86)',
   'NODE_ENV',
   'CI',
   'FORCE_COLOR',
   'NO_COLOR',
   'VIRTUAL_ENV',
+  'CONDA_PREFIX',
+  'CONDA_DEFAULT_ENV',
+  'PYTHONPATH',
+  'PYTHONUTF8',
+  'PYTHONIOENCODING',
+  'INCLUDE',
+  'LIB',
+  'LIBPATH',
   'GOPATH',
   'CARGO_HOME',
   'RUSTUP_HOME',
@@ -108,20 +133,78 @@ const TOOL_SPECS = ${serializedTools};
 // Immutable product security baseline. Cloud downloads cannot weaken or override these defaults.
 const BUILTIN_SAFE_POLICY = ${serializedBuiltinPolicy};
 
+// -------------------- Private User State (~/.geminipro) --------------------
+const STATE_DIR = process.env.GEMINIPRO_STATE_DIR
+  ? path.resolve(process.env.GEMINIPRO_STATE_DIR)
+  : path.join(os.homedir(), '.geminipro');
+const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
+const OAUTH_STATE_FILE = path.join(STATE_DIR, 'oauth-state.json');
+
+function ensureStateDir() {
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(STATE_DIR, 0o700); } catch {}
+}
+
+function writePrivateJson(filePath, data) {
+  ensureStateDir();
+  const tmpPath = \`\${filePath}.tmp.\${process.pid}.\${Date.now()}\`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmpPath, 0o600); } catch {}
+  fs.renameSync(tmpPath, filePath);
+  try { fs.chmodSync(filePath, 0o600); } catch {}
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 // -------------------- CLI Argument Parsing --------------------
+const VALID_TUNNEL_PROVIDERS = new Set(['auto', 'ngrok', 'cloudflared', 'none']);
+const DOMAIN_HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+function normalizeNgrokDomain(raw) {
+  let value = String(raw || '').trim();
+  value = value.replace(/^https?:\\/\\//i, '').replace(/\\/+$/, '');
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     dir: process.cwd(),
     port: 3847,
     token: '',
     relay: '',
+    tunnel: 'auto',
+    tunnelExplicit: false,
+    ngrokDomain: '',
     noTunnel: false,
     readOnly: Boolean(BUILTIN_SAFE_POLICY.readOnly),
     shellMode: BUILTIN_SAFE_POLICY.shellMode || 'disabled',
     allowUrlToken: Boolean(BUILTIN_SAFE_POLICY.allowUrlToken),
     extraAllowedCommands: [],
+    syncKey: String(process.env.GEMINIPRO_SYNC_KEY || '').trim(),
+    saveConfig: false,
+    noConfig: false,
+    resetConfig: false,
+    ephemeralOAuth: false,
+    resetOAuth: false,
     help: false,
     version: false,
+    explicit: {
+      port: false,
+      tunnel: false,
+      ngrokDomain: false,
+      readOnly: false,
+      shellMode: false,
+      allowUrlToken: false,
+      syncKey: Boolean(process.env.GEMINIPRO_SYNC_KEY && process.env.GEMINIPRO_SYNC_KEY.trim()),
+    },
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -129,18 +212,69 @@ function parseArgs(argv) {
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--version' || arg === '-v') opts.version = true;
     else if (arg === '--dir' || arg === '-d') opts.dir = argv[++i] || process.cwd();
-    else if (arg === '--port' || arg === '-p') opts.port = Number(argv[++i] || 3847);
-    else if (arg === '--token' || arg === '-t') opts.token = argv[++i] || '';
+    else if (arg === '--port' || arg === '-p') {
+      opts.port = Number(argv[++i] || 3847);
+      opts.explicit.port = true;
+    } else if (arg === '--token' || arg === '-t') opts.token = argv[++i] || '';
     else if (arg === '--relay' || arg === '-r') opts.relay = argv[++i] || '';
-    else if (arg === '--no-tunnel') opts.noTunnel = true;
-    else if (arg === '--read-only') opts.readOnly = true;
-    else if (arg === '--no-bash') opts.shellMode = 'disabled';
-    else if (arg === '--allowlist-cli') opts.shellMode = 'allowlist';
-    else if (arg === '--allow-cmd') {
+    else if (arg === '--tunnel') {
+      opts.tunnel = String(argv[++i] || '').trim().toLowerCase();
+      opts.tunnelExplicit = true;
+      opts.explicit.tunnel = true;
+    } else if (arg.startsWith('--tunnel=')) {
+      opts.tunnel = arg.slice('--tunnel='.length).trim().toLowerCase();
+      opts.tunnelExplicit = true;
+      opts.explicit.tunnel = true;
+    } else if (arg === '--ngrok-domain') {
+      opts.ngrokDomain = normalizeNgrokDomain(argv[++i] || '');
+      opts.explicit.ngrokDomain = true;
+    } else if (arg.startsWith('--ngrok-domain=')) {
+      opts.ngrokDomain = normalizeNgrokDomain(arg.slice('--ngrok-domain='.length));
+      opts.explicit.ngrokDomain = true;
+    } else if (arg === '--no-tunnel') {
+      opts.noTunnel = true;
+      opts.tunnel = 'none';
+      opts.tunnelExplicit = true;
+      opts.explicit.tunnel = true;
+    } else if (arg === '--read-only') {
+      opts.readOnly = true;
+      opts.explicit.readOnly = true;
+    } else if (arg === '--no-bash') {
+      opts.shellMode = 'disabled';
+      opts.explicit.shellMode = true;
+    } else if (arg === '--allowlist-cli') {
+      opts.shellMode = 'allowlist';
+      opts.explicit.shellMode = true;
+    } else if (arg === '--allow-cmd') {
       const cmd = String(argv[++i] || '').trim();
-      if (/^[a-zA-Z0-9._-]+$/.test(cmd)) opts.extraAllowedCommands.push(cmd);
-    } else if (arg === '--allow-all-cli') opts.shellMode = 'unrestricted';
-    else if (arg === '--bearer-only') opts.allowUrlToken = false;
+      if (ALLOWED_CMD_NAME_RE.test(cmd)) opts.extraAllowedCommands.push(cmd);
+    } else if (arg === '--allow-all-cli') {
+      opts.shellMode = 'unrestricted';
+      opts.explicit.shellMode = true;
+    } else if (arg === '--bearer-only') {
+      opts.allowUrlToken = false;
+      opts.explicit.allowUrlToken = true;
+    } else if (arg === '--sync-key') {
+      opts.syncKey = String(argv[++i] || '').trim();
+      opts.explicit.syncKey = true;
+    } else if (arg.startsWith('--sync-key=')) {
+      opts.syncKey = arg.slice('--sync-key='.length).trim();
+      opts.explicit.syncKey = true;
+    } else if (arg === '--save-config') {
+      opts.saveConfig = true;
+    } else if (arg === '--no-config') {
+      opts.noConfig = true;
+    } else if (arg === '--reset-config') {
+      opts.resetConfig = true;
+    } else if (arg === '--ephemeral-oauth') {
+      opts.ephemeralOAuth = true;
+    } else if (arg === '--reset-oauth') {
+      opts.resetOAuth = true;
+    }
+  }
+
+  if (opts.tunnel === 'none') {
+    opts.noTunnel = true;
   }
   return opts;
 }
@@ -160,21 +294,101 @@ Usage:
   node geminipro.mjs [options]
 
 Options:
-  --dir <path>         Authorized workspace root (default: current directory)
-  --port <port>        Local MCP server port in direct mode (default: 3847)
-  --token <token>      Custom secret token (default: fresh random 256-bit token)
-  --relay <wss-url>    Connect to GeminiPro Cloud Relay WebSocket instead of local tunnel
-  --no-tunnel          Do not auto-spawn cloudflared in local direct mode
-  --read-only          Allow read/search/git inspection only (unbreakable local ceiling)
-  --no-bash            Disable local CLI command execution (default, unbreakable ceiling)
-  --allowlist-cli      Enable allowlist-only local CLI commands (sets local ceiling to allowlist)
-  --allow-cmd <name>   Add an executable name to the local allowlist (repeatable)
-  --allow-all-cli      Allow any local CLI command inside workspace root (trusted repos only)
-  --bearer-only        Accept only Authorization: Bearer <token> (disallow token in URL path)
-  -v, --version        Show CLI version
-  -h, --help           Show this help message
+  --dir <path>              Authorized workspace root (default: current directory)
+  --port <port>             Local MCP server port in direct mode (default: 3847)
+  --token <token>           Custom secret token (default: fresh random 256-bit token)
+  --relay <wss-url>         Connect to GeminiPro Cloud Relay WebSocket instead of local tunnel
+  --tunnel <provider>       Direct mode tunnel: auto | ngrok | cloudflared | none (default: auto)
+  --ngrok-domain <domain>   Bind a fixed ngrok static domain (auto-selects ngrok)
+  --no-tunnel               Alias for --tunnel none (do not auto-spawn any tunnel)
+  --read-only               Allow read/search/git inspection only (unbreakable local ceiling)
+  --no-bash                 Disable local CLI command execution (default, unbreakable ceiling)
+  --allowlist-cli           Enable allowlist-only local CLI commands (sets local ceiling to allowlist)
+  --allow-cmd <name>        Add an executable name to the local allowlist (repeatable, e.g. colab, g++)
+  --allow-all-cli           Allow any local CLI command inside workspace root (trusted repos only)
+  --bearer-only             Accept only Authorization: Bearer <token> (disallow token in URL path)
+  --save-config             Save current tunnel/policy/sync-key flags to ~/.geminipro/config.json
+  --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
+  --reset-config            Delete saved defaults (~/.geminipro/config.json)
+  --sync-key <passphrase>   Shared passphrase (>=12 chars) for zero-file-copy multi-device OAuth sync
+  --ephemeral-oauth         Keep OAuth 2.1 clients/tokens in memory only (do not persist across restarts)
+  --reset-oauth             Revoke all persisted OAuth 2.1 clients/tokens (~/.geminipro/oauth-state.json)
+  -v, --version             Show CLI version
+  -h, --help                Show this help message
 \`);
   process.exit(0);
+}
+
+if (cli.resetConfig) {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      fs.unlinkSync(CONFIG_FILE);
+      console.log(\`[GeminiPro] Cleared saved defaults (\${CONFIG_FILE}).\`);
+    }
+  } catch (err) {
+    console.warn('[GeminiPro] Could not remove saved config:', err?.message || err);
+  }
+}
+
+let loadedSavedConfig = false;
+if (!cli.noConfig && !cli.resetConfig && !cli.relay) {
+  const saved = readJsonSafe(CONFIG_FILE);
+  if (saved) {
+    loadedSavedConfig = true;
+    if (!cli.explicit.port && Number.isInteger(saved.port) && saved.port >= 1 && saved.port <= 65535) {
+      cli.port = saved.port;
+    }
+    if (!cli.explicit.tunnel && typeof saved.tunnel === 'string' && VALID_TUNNEL_PROVIDERS.has(saved.tunnel)) {
+      cli.tunnel = saved.tunnel;
+      if (cli.tunnel === 'none') cli.noTunnel = true;
+    }
+    if (!cli.explicit.ngrokDomain && !cli.explicit.tunnel && typeof saved.ngrokDomain === 'string' && saved.ngrokDomain.trim()) {
+      cli.ngrokDomain = normalizeNgrokDomain(saved.ngrokDomain);
+    }
+    if (!cli.explicit.readOnly && typeof saved.readOnly === 'boolean') {
+      cli.readOnly = saved.readOnly;
+    }
+    if (
+      !cli.explicit.shellMode &&
+      (saved.shellMode === 'disabled' || saved.shellMode === 'allowlist' || saved.shellMode === 'unrestricted')
+    ) {
+      cli.shellMode = saved.shellMode;
+    }
+    if (!cli.explicit.allowUrlToken && typeof saved.allowUrlToken === 'boolean') {
+      cli.allowUrlToken = saved.allowUrlToken;
+    }
+    if (!cli.explicit.syncKey && typeof saved.syncKey === 'string' && saved.syncKey.trim()) {
+      cli.syncKey = saved.syncKey.trim();
+    }
+    if (Array.isArray(saved.extraAllowedCommands)) {
+      const savedCmds = saved.extraAllowedCommands
+        .map((c) => String(c || '').trim())
+        .filter((c) => ALLOWED_CMD_NAME_RE.test(c));
+      cli.extraAllowedCommands = Array.from(new Set([...savedCmds, ...cli.extraAllowedCommands]));
+    }
+  }
+}
+
+if (cli.syncKey && cli.syncKey.length < 12) {
+  console.error('[GeminiPro] --sync-key must be at least 12 characters long for multi-device OAuth security.');
+  process.exit(1);
+}
+
+if (!VALID_TUNNEL_PROVIDERS.has(cli.tunnel)) {
+  console.error(\`[GeminiPro] Invalid --tunnel value: "\${cli.tunnel}". Expected one of: auto, ngrok, cloudflared, none.\`);
+  process.exit(1);
+}
+
+if (cli.ngrokDomain) {
+  if (cli.ngrokDomain.length > 253 || !DOMAIN_HOSTNAME_RE.test(cli.ngrokDomain)) {
+    console.error(\`[GeminiPro] Invalid --ngrok-domain value: "\${cli.ngrokDomain}". Expected a valid hostname like "my-dev.ngrok-free.app".\`);
+    process.exit(1);
+  }
+  if (cli.tunnelExplicit && cli.tunnel !== 'ngrok' && cli.tunnel !== 'auto') {
+    console.error(\`[GeminiPro] --ngrok-domain cannot be combined with --tunnel \${cli.tunnel}.\`);
+    process.exit(1);
+  }
+  cli.tunnel = 'ngrok';
 }
 
 if (!fs.existsSync(path.resolve(cli.dir))) {
@@ -188,6 +402,27 @@ const ACTIVE_TOKEN = cli.token || crypto.randomBytes(32).toString('hex');
 if (!Number.isInteger(cli.port) || cli.port < 1 || cli.port > 65535) {
   console.error(\`[GeminiPro] Invalid --port value: \${cli.port}. Expected an integer between 1 and 65535.\`);
   process.exit(1);
+}
+
+if (cli.saveConfig) {
+  try {
+    writePrivateJson(CONFIG_FILE, {
+      version: 1,
+      tunnel: cli.tunnel,
+      ngrokDomain: cli.ngrokDomain || '',
+      port: cli.port,
+      readOnly: Boolean(cli.readOnly),
+      shellMode: cli.shellMode,
+      allowUrlToken: Boolean(cli.allowUrlToken),
+      extraAllowedCommands: Array.from(new Set(cli.extraAllowedCommands)),
+      ...(cli.syncKey ? { syncKey: cli.syncKey } : {}),
+    });
+    console.log(\`[GeminiPro] Saved default launch config to \${CONFIG_FILE}. Next time just run: node geminipro.mjs --dir .\`);
+  } catch (err) {
+    console.warn('[GeminiPro] Failed to save config:', err?.message || err);
+  }
+} else if (loadedSavedConfig) {
+  console.log(\`[GeminiPro] Loaded saved defaults from \${CONFIG_FILE} (override with flags or --no-config).\`);
 }
 
 const initialAllowedCommands = Array.from(
@@ -234,7 +469,7 @@ function mergeTightenedPolicy(remotePolicy) {
   const mergedDenied = Array.from(new Set([...LOCAL_CEILING.baseDeniedPaths, ...remoteDenied]));
 
   const remoteAllowed = Array.isArray(remotePolicy.allowedCommands)
-    ? remotePolicy.allowedCommands.map((c) => String(c).trim()).filter((c) => /^[a-zA-Z0-9._-]+$/.test(c))
+    ? remotePolicy.allowedCommands.map((c) => String(c).trim()).filter((c) => ALLOWED_CMD_NAME_RE.test(c))
     : LOCAL_CEILING.allowedCommands;
   // In allowlist mode, remote can only narrow the locally approved command set
   const ceilingCmdSet = new Set(LOCAL_CEILING.allowedCommands);
@@ -563,17 +798,51 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
         );
       }
       const safeEnv = buildSafeSubprocessEnv();
-      if (process.platform === 'win32' && WIN_CMD_SHIMS.has(executable.toLowerCase())) {
-        if (/[&|<>^%\\r\\n]/.test(trimmed)) {
-          return reject(
-            new Error('Special cmd.exe characters are blocked for Windows .cmd shims in Allowlist mode.')
-          );
+      const resolveWinShim = (exeName) => {
+        const lower = exeName.toLowerCase();
+        if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return { isShim: true, resolved: exeName };
+        if (lower.endsWith('.exe') || lower.endsWith('.com')) return { isShim: false, resolved: exeName };
+        const pathDirs = String(safeEnv.PATH || process.env.PATH || '').split(';').filter(Boolean);
+        for (const dir of pathDirs) {
+          for (const ext of ['.exe', '.com']) {
+            const candidate = path.join(dir, exeName + ext);
+            try {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                return { isShim: false, resolved: candidate };
+              }
+            } catch {}
+          }
+          for (const ext of ['.cmd', '.bat']) {
+            const candidate = path.join(dir, exeName + ext);
+            try {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                return { isShim: true, resolved: exeName };
+              }
+            } catch {}
+          }
         }
-        child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', executable, ...parts.slice(1)], {
-          cwd: ROOT_REAL,
-          shell: false,
-          env: safeEnv,
-        });
+        return { isShim: WIN_CMD_SHIMS.has(lower), resolved: exeName };
+      };
+      if (process.platform === 'win32') {
+        const winTarget = resolveWinShim(executable);
+        if (winTarget.isShim) {
+          if (/[&|<>^%\\r\\n]/.test(trimmed)) {
+            return reject(
+              new Error('Special cmd.exe characters are blocked for Windows .cmd/.bat shims in Allowlist mode.')
+            );
+          }
+          child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', winTarget.resolved, ...parts.slice(1)], {
+            cwd: ROOT_REAL,
+            shell: false,
+            env: safeEnv,
+          });
+        } else {
+          child = spawn(winTarget.resolved, parts.slice(1), {
+            cwd: ROOT_REAL,
+            shell: false,
+            env: safeEnv,
+          });
+        }
       } else {
         child = spawn(executable, parts.slice(1), {
           cwd: ROOT_REAL,
@@ -811,12 +1080,28 @@ async function executeTool(toolName, args = {}) {
         return { text: 'Current workspace is not a Git repository (no .git directory found).' };
       }
       try {
-        // Use machine-readable NUL-delimited porcelain output to avoid core.quotePath quoting/octal escapes
-        const raw = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-z', '--branch'], {
-          cwd: ROOT_REAL,
-          encoding: 'utf8',
-          maxBuffer: 2 * 1024 * 1024,
-        });
+        // Force rename/copy detection and disable quotePath regardless of local/repo git config
+        const raw = execFileSync(
+          'git',
+          [
+            '-c',
+            'core.quotePath=false',
+            '-c',
+            'diff.renames=copies',
+            '-c',
+            'status.renames=copies',
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '--branch',
+            '--renames',
+          ],
+          {
+            cwd: ROOT_REAL,
+            encoding: 'utf8',
+            maxBuffer: 2 * 1024 * 1024,
+          }
+        );
         const tokens = raw.split('\\u0000');
         const outLines = [];
         let redactedCount = 0;
@@ -870,9 +1155,24 @@ async function executeTool(toolName, args = {}) {
         };
 
         // Unified fail-closed pipeline for file, directory, and full-repo diffs:
-        // ALWAYS run --name-status -z across the FULL repository BEFORE scoping so Git's diffcore-rename
-        // exposes protected rename/copy sources even when the caller queries only the destination file/directory.
-        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z'], {
+        // ALWAYS run full-repo --name-status -z with explicit rename + copy detection
+        // (--find-renames --find-copies --find-copies-harder & -c diff.renames=copies)
+        // BEFORE scoping, regardless of local/repo diff.renames=false configuration.
+        const detectArgs = [
+          '--literal-pathspecs',
+          '-c',
+          'core.quotePath=false',
+          '-c',
+          'diff.renames=copies',
+          'diff',
+          ...(args.staged ? ['--cached'] : []),
+          '--find-renames',
+          '--find-copies',
+          '--find-copies-harder',
+          '--name-status',
+          '-z',
+        ];
+        const metaRaw = execFileSync('git', detectArgs, {
           cwd: ROOT_REAL,
           encoding: 'utf8',
           maxBuffer: 2 * 1024 * 1024,
@@ -977,7 +1277,33 @@ function getVisibleTools() {
     if (policy.readOnly && t.access === 'write' && t.name !== 'manage_plan') return false;
     if (policy.shellMode === 'disabled' && t.access === 'cli') return false;
     return true;
-  }).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  }).map((t) => {
+    let description = t.description;
+    let annotations = t.annotations ? { ...t.annotations } : undefined;
+    if (t.name === 'run_command') {
+      if (policy.shellMode === 'allowlist') {
+        description += \` Allowed executables: \${(policy.allowedCommands || []).join(', ')}.\`;
+      } else if (policy.shellMode === 'unrestricted') {
+        description += ' Unrestricted local CLI mode is active inside the workspace root.';
+      }
+    }
+    if (t.name === 'manage_plan' && policy.readOnly) {
+      description = 'Read .geminipro/plan.md (workspace is currently in read-only mode).';
+      annotations = {
+        title: 'Read Workspace Plan',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      };
+    }
+    return {
+      name: t.name,
+      description,
+      inputSchema: t.inputSchema,
+      ...(annotations ? { annotations } : {}),
+    };
+  });
 }
 
 function sendRpcResponse(req, res, payload, extraHeaders = {}) {
@@ -1127,6 +1453,400 @@ function startRelayMode(relayUrl) {
 // -------------------- Mode 2: Local Direct Streamable HTTP Server --------------------
 function startLocalDirectMode() {
   const activeSessions = new Set();
+  const OAUTH_APPROVAL_CODE = crypto.randomBytes(9).toString('base64url');
+  const SYNC_KEY = cli.syncKey || '';
+  const BUILTIN_OAUTH_CLIENT_ID = 'geminipro-mcp-client';
+  const ACCESS_TOKEN_TTL_SEC = 86400; // 24 hours for uninterrupted daily coding sessions
+  const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+  const CONSENT_TTL_MS = 15 * 60 * 1000;
+
+  let activePublicBase = cli.ngrokDomain ? \`https://\${cli.ngrokDomain}\` : '';
+
+  const oauthClients = new Map();
+  oauthClients.set(BUILTIN_OAUTH_CLIENT_ID, {
+    clientId: BUILTIN_OAUTH_CLIENT_ID,
+    clientName: 'Gemini MCP Client',
+    redirectUris: [],
+    tokenEndpointAuthMethod: 'none',
+    isStaticBuiltin: true,
+    createdAt: Date.now(),
+  });
+  const oauthConsents = new Map();
+  const oauthCodes = new Map();
+  const oauthAccessTokens = new Map();
+  const oauthRefreshTokens = new Map();
+  const revokedRefreshJtis = new Map();
+  const oauthFailedApprovals = new Map();
+
+  function deriveOAuthSigningKey(purpose) {
+    return crypto.createHmac('sha256', SYNC_KEY).update(\`geminipro-oauth-v1:\${purpose}\`, 'utf8').digest();
+  }
+
+  function signOAuthToken(prefix, purpose, payloadObj) {
+    const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', deriveOAuthSigningKey(purpose)).update(\`\${prefix}.\${encoded}\`, 'utf8').digest('base64url');
+    return \`\${prefix}.\${encoded}.\${sig}\`;
+  }
+
+  function verifySignedOAuthToken(token, prefix, purpose, requireExp = true) {
+    if (!SYNC_KEY || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== prefix || !parts[1] || !parts[2]) return null;
+    const expectedSig = crypto
+      .createHmac('sha256', deriveOAuthSigningKey(purpose))
+      .update(\`\${prefix}.\${parts[1]}\`, 'utf8')
+      .digest('base64url');
+    if (!timingSafeEqualStr(parts[2], expectedSig)) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+      if (requireExp && (typeof payload.exp !== 'number' || payload.exp <= Date.now())) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveOAuthClient(clientId) {
+    const direct = oauthClients.get(clientId);
+    if (direct) return direct;
+    if (SYNC_KEY && typeof clientId === 'string' && clientId.startsWith('gp_cli1.')) {
+      const p = verifySignedOAuthToken(clientId, 'gp_cli1', 'client', false);
+      if (p && typeof p.n === 'string' && Array.isArray(p.r) && p.m === 'none') {
+        const reconstructed = {
+          clientId,
+          clientName: p.n.slice(0, 120),
+          redirectUris: p.r.filter((u) => typeof u === 'string'),
+          tokenEndpointAuthMethod: 'none',
+          createdAt: typeof p.iat === 'number' ? p.iat : Date.now(),
+        };
+        oauthClients.set(clientId, reconstructed);
+        return reconstructed;
+      }
+    }
+    return null;
+  }
+
+  function pruneOAuthExpired() {
+    const now = Date.now();
+    for (const [k, v] of oauthConsents) if (v.expiresAt <= now) oauthConsents.delete(k);
+    for (const [k, v] of oauthCodes) if (v.expiresAt <= now) oauthCodes.delete(k);
+    for (const [k, v] of oauthAccessTokens) if (v.expiresAt <= now) oauthAccessTokens.delete(k);
+    for (const [k, v] of oauthRefreshTokens) if (v.expiresAt <= now) oauthRefreshTokens.delete(k);
+    for (const [k, exp] of revokedRefreshJtis) if (exp <= now) revokedRefreshJtis.delete(k);
+  }
+
+  function saveOAuthState() {
+    if (cli.ephemeralOAuth) return;
+    pruneOAuthExpired();
+    try {
+      const clients = [];
+      for (const rec of oauthClients.values()) {
+        if (!rec.isStaticBuiltin) clients.push(rec);
+      }
+      writePrivateJson(OAUTH_STATE_FILE, {
+        version: 1,
+        clients,
+        accessTokens: Array.from(oauthAccessTokens.values()),
+        refreshTokens: Array.from(oauthRefreshTokens.values()),
+        revokedJtis: Array.from(revokedRefreshJtis.entries()),
+      });
+    } catch (err) {
+      console.warn('[OAuth] Could not persist OAuth state:', err?.message || err);
+    }
+  }
+
+  if (cli.resetOAuth) {
+    try {
+      if (fs.existsSync(OAUTH_STATE_FILE)) {
+        fs.unlinkSync(OAUTH_STATE_FILE);
+        console.log(\`[OAuth] Revoked all saved OAuth authorizations (\${OAUTH_STATE_FILE}).\`);
+      }
+      if (SYNC_KEY) {
+        console.log('[OAuth] Tip: Multi-device --sync-key is active. To revoke cross-device tokens everywhere, change --sync-key to a new passphrase.');
+      }
+    } catch (err) {
+      console.warn('[OAuth] Could not clear OAuth state:', err?.message || err);
+    }
+  } else if (!cli.ephemeralOAuth) {
+    const persisted = readJsonSafe(OAUTH_STATE_FILE);
+    if (persisted) {
+      const now = Date.now();
+      let restoredClients = 0;
+      let restoredTokens = 0;
+      if (Array.isArray(persisted.clients)) {
+        for (const c of persisted.clients) {
+          if (c && typeof c.clientId === 'string' && Array.isArray(c.redirectUris)) {
+            oauthClients.set(c.clientId, c);
+            restoredClients += 1;
+          }
+        }
+      }
+      if (Array.isArray(persisted.accessTokens)) {
+        for (const t of persisted.accessTokens) {
+          if (t && typeof t.token === 'string' && typeof t.expiresAt === 'number' && t.expiresAt > now) {
+            oauthAccessTokens.set(t.token, t);
+            restoredTokens += 1;
+          }
+        }
+      }
+      if (Array.isArray(persisted.refreshTokens)) {
+        for (const r of persisted.refreshTokens) {
+          if (r && typeof r.token === 'string' && typeof r.expiresAt === 'number' && r.expiresAt > now) {
+            oauthRefreshTokens.set(r.token, r);
+          }
+        }
+      }
+      if (Array.isArray(persisted.revokedJtis)) {
+        for (const entry of persisted.revokedJtis) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && entry[1] > now) {
+            revokedRefreshJtis.set(entry[0], entry[1]);
+          }
+        }
+      }
+      if (restoredClients > 0 || restoredTokens > 0) {
+        console.log(
+          \`[OAuth] Restored \${restoredClients} authorized client(s) & \${restoredTokens} active token(s) from \${OAUTH_STATE_FILE} (no re-login needed).\`
+        );
+      }
+    }
+  }
+
+  function escapeHtml(raw) {
+    return String(raw)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sha256Base64Url(input) {
+    return crypto.createHash('sha256').update(input, 'utf8').digest('base64url');
+  }
+
+  function resolveDirectBaseUrl(req) {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const isLocalHost = /^(127\\.0\\.0\\.1|localhost|\\[::1\\])(?::\\d+)?$/i.test(host);
+    if (isLocalHost) {
+      return \`http://\${host}\`;
+    }
+    if (activePublicBase) {
+      return activePublicBase;
+    }
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http';
+    if (host && /^[a-zA-Z0-9.-]+(?::\\d{1,5})?$/.test(host)) {
+      return \`\${proto}://\${host}\`;
+    }
+    return \`http://127.0.0.1:\${cli.port}\`;
+  }
+
+  function isAllowedOAuthRedirectUri(raw, strictGoogleOrLoopbackOnly = false) {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) return false;
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (parsed.hash || parsed.username || parsed.password) return false;
+    const h = parsed.hostname.toLowerCase();
+    const isLoopback = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+    if (parsed.protocol === 'http:') return isLoopback;
+    if (parsed.protocol !== 'https:') return false;
+    if (strictGoogleOrLoopbackOnly) {
+      return (
+        isLoopback ||
+        h === 'gemini.google.com' ||
+        h === 'aistudio.google.com' ||
+        h === 'vertexaisearch.cloud.google.com' ||
+        h.endsWith('.google.com') ||
+        h.endsWith('.googleusercontent.com')
+      );
+    }
+    return true;
+  }
+
+  function isValidOAuthResource(resource, publicBase) {
+    if (!resource) return true;
+    let parsedRes;
+    let parsedBase;
+    try {
+      parsedRes = new URL(resource);
+      parsedBase = new URL(publicBase);
+    } catch {
+      return false;
+    }
+    if (parsedRes.origin.toLowerCase() !== parsedBase.origin.toLowerCase()) return false;
+    const cleanPath = parsedRes.pathname.replace(/\\/+$/, '');
+    return cleanPath === '' || cleanPath === '/mcp';
+  }
+
+  function sanitizeOAuthScope(raw) {
+    if (typeof raw !== 'string') return 'mcp:tools';
+    const tokens = raw.trim().split(/\\s+/).filter((t) => /^[a-zA-Z0-9:_./-]{1,64}$/.test(t)).slice(0, 12);
+    return tokens.length > 0 ? tokens.join(' ') : 'mcp:tools';
+  }
+
+  function buildOAuthHtmlHeaders() {
+    return {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Pragma: 'no-cache',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      // Omit form-action so Chromium allows cross-origin 302 OAuth callback redirects after POST
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    };
+  }
+
+  function sendOAuthErrorPage(res, title, detail) {
+    const html = \`<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>\${escapeHtml(title)} - GeminiPro</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F17;color:#E6EDF3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}.card{width:100%;max-width:440px;background:#111827;border:1px solid #2D3A4F;border-radius:12px;padding:24px}h1{margin:0 0 10px;font-size:18px;color:#FCA5A5}p{margin:0;font-size:13px;line-height:1.6;color:#94A3B8;word-break:break-word}</style>
+</head><body><div class="card"><h1>\${escapeHtml(title)}</h1><p>\${escapeHtml(detail)}</p></div></body></html>\`;
+    res.writeHead(400, buildOAuthHtmlHeaders());
+    res.end(html);
+  }
+
+  function sendOAuthConsentPage(res, record, errorMessage = '') {
+    let redirectHost = record.redirectUri;
+    try { redirectHost = new URL(record.redirectUri).origin; } catch {}
+    const policySummary = \`\${policy.readOnly ? '只读' : '可写'} · \${policy.shellMode === 'disabled' ? '终端已关闭' : policy.shellMode === 'allowlist' ? '白名单命令' : '自由 CLI'}\`;
+    const errBlock = errorMessage ? \`<div class="err">\${escapeHtml(errorMessage)}</div>\` : '';
+    const html = \`<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>授权 MCP 连接 - GeminiPro</title>
+<style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F17;color:#E6EDF3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px}.card{width:100%;max-width:460px;background:#111827;border:1px solid #2D3A4F;border-radius:14px;padding:26px;box-shadow:0 18px 42px rgba(0,0,0,.45)}.eyebrow{font-size:12px;color:#60A5FA;font-weight:600;margin-bottom:6px}h1{margin:0 0 8px;font-size:19px;color:#fff}.sub{margin:0 0 18px;font-size:13px;line-height:1.55;color:#94A3B8}.meta{background:#0B0F17;border:1px solid #1F2937;border-radius:10px;padding:12px 14px;margin-bottom:18px;font-size:12px}.row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid #1F2937}.row:last-child{border-bottom:none}.k{color:#94A3B8;white-space:nowrap}.v{color:#E6EDF3;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;text-align:right;word-break:break-all}label{display:block;font-size:12px;font-weight:600;color:#CBD5E1;margin-bottom:6px}input[type=password]{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #2D3A4F;background:#0B0F17;color:#fff;font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}input[type=password]:focus{border-color:#3B82F6}.hint{font-size:11px;color:#94A3B8;margin-top:6px;line-height:1.5}.err{margin:0 0 14px;padding:10px 12px;border-radius:8px;background:rgba(220,38,38,.12);border:1px solid rgba(220,38,38,.35);color:#FCA5A5;font-size:12px}.actions{display:flex;gap:10px;margin-top:18px}button{flex:1;padding:10px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid transparent}.btn-primary{background:#3B82F6;color:#fff}.btn-primary:hover{background:#2563EB}.btn-secondary{background:#172033;color:#CBD5E1;border-color:#2D3A4F}.btn-secondary:hover{background:#1E293B}</style>
+</head><body><div class="card">
+<div class="eyebrow">GeminiPro Local CLI · OAuth 2.1</div>
+<h1>批准 MCP 客户端访问</h1>
+<p class="sub">外部客户端正在请求访问你的本地工作区。请确认回调来源无误后输入本地终端打印的授权码。</p>
+<div class="meta">
+<div class="row"><span class="k">请求客户端</span><span class="v">\${escapeHtml(record.clientName)}</span></div>
+<div class="row"><span class="k">回调来源</span><span class="v">\${escapeHtml(redirectHost)}</span></div>
+<div class="row"><span class="k">本地工作区</span><span class="v">\${escapeHtml(WORKSPACE_NAME)}</span></div>
+<div class="row"><span class="k">当前权限</span><span class="v">\${escapeHtml(policySummary)}</span></div>
+</div>
+\${errBlock}
+<form method="POST" action="/oauth/authorize" autocomplete="off">
+<input type="hidden" name="csrf_token" value="\${escapeHtml(record.csrfToken)}">
+<label for="approval_secret">OAuth 授权码（或 Bearer Token）</label>
+<input id="approval_secret" name="approval_secret" type="password" required autofocus placeholder="复制本地终端中的 OAuth Approval Code">
+<div class="hint">请查看运行 geminipro.mjs 的本地终端，输入其中打印的 OAuth Approval Code 或 Bearer Token。</div>
+<div class="actions">
+<button type="submit" name="decision" value="deny" class="btn-secondary" formnovalidate>拒绝</button>
+<button type="submit" name="decision" value="approve" class="btn-primary">批准连接</button>
+</div></form></div></body></html>\`;
+    res.writeHead(200, buildOAuthHtmlHeaders());
+    res.end(html);
+  }
+
+  async function readRawBody(req, maxBytes) {
+    const chunks = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        req.destroy();
+        const err = new Error('PAYLOAD_TOO_LARGE');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        throw err;
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  function parseFormOrJsonBody(raw, contentType) {
+    const ct = String(contentType || '').toLowerCase();
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(raw);
+      const out = {};
+      for (const [k, v] of params.entries()) out[k] = v;
+      return out;
+    }
+    if (ct.includes('application/json')) {
+      const parsed = JSON.parse(raw || '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    }
+    // Auto-detect fallback
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    }
+    const params = new URLSearchParams(raw);
+    const out = {};
+    for (const [k, v] of params.entries()) out[k] = v;
+    return out;
+  }
+
+  function isApprovalRateLimited(ip) {
+    const entry = oauthFailedApprovals.get(ip);
+    if (!entry) return false;
+    if (Date.now() > entry.resetAt) {
+      oauthFailedApprovals.delete(ip);
+      return false;
+    }
+    return entry.count >= 10;
+  }
+
+  function recordApprovalFailure(ip) {
+    const now = Date.now();
+    const entry = oauthFailedApprovals.get(ip);
+    if (!entry || now > entry.resetAt) {
+      oauthFailedApprovals.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  function issueOAuthTokenPair(clientId, scope, resource) {
+    if (oauthAccessTokens.size >= 200) {
+      const oldest = oauthAccessTokens.keys().next().value;
+      if (oldest) oauthAccessTokens.delete(oldest);
+    }
+    if (oauthRefreshTokens.size >= 200) {
+      const oldest = oauthRefreshTokens.keys().next().value;
+      if (oldest) oauthRefreshTokens.delete(oldest);
+    }
+    const now = Date.now();
+    const accessExp = now + ACCESS_TOKEN_TTL_SEC * 1000;
+    const refreshExp = now + REFRESH_TOKEN_TTL_MS;
+    const accessToken = SYNC_KEY
+      ? signOAuthToken('gp_at1', 'access', { cid: clientId, scp: scope, res: resource || '', iat: now, exp: accessExp })
+      : \`gp_at_\${crypto.randomBytes(32).toString('hex')}\`;
+    const refreshJti = crypto.randomBytes(12).toString('base64url');
+    const refreshToken = SYNC_KEY
+      ? signOAuthToken('gp_rt1', 'refresh', { cid: clientId, scp: scope, res: resource || '', jti: refreshJti, iat: now, exp: refreshExp })
+      : \`gp_rt_\${crypto.randomBytes(32).toString('hex')}\`;
+    oauthAccessTokens.set(accessToken, { token: accessToken, clientId, scope, resource, expiresAt: accessExp });
+    oauthRefreshTokens.set(refreshToken, { token: refreshToken, clientId, scope, resource, jti: refreshJti, expiresAt: refreshExp });
+    saveOAuthState();
+    return {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: ACCESS_TOKEN_TTL_SEC,
+      refresh_token: refreshToken,
+      scope,
+    };
+  }
+
+  function verifyOAuthAccessToken(candidate) {
+    if (!candidate) return false;
+    if (SYNC_KEY && candidate.startsWith('gp_at1.')) {
+      return Boolean(verifySignedOAuthToken(candidate, 'gp_at1', 'access', true));
+    }
+    if (!candidate.startsWith('gp_at_')) return false;
+    pruneOAuthExpired();
+    const rec = oauthAccessTokens.get(candidate);
+    return Boolean(rec && rec.expiresAt > Date.now());
+  }
 
   function isAllowedOrigin(req) {
     const originHeader = req.headers.origin;
@@ -1155,7 +1875,7 @@ function startLocalDirectMode() {
     const authHeader = req.headers.authorization || '';
     if (authHeader.startsWith('Bearer ')) {
       const candidate = authHeader.slice(7).trim();
-      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN)) return true;
+      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN) || verifyOAuthAccessToken(candidate)) return true;
     }
     if (policy.allowUrlToken) {
       const match = urlObj.pathname.match(/^\\/mcp\\/([^/]+)$/);
@@ -1168,14 +1888,444 @@ function startLocalDirectMode() {
 
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', \`http://127.0.0.1:\${cli.port}\`);
+    const pathname = urlObj.pathname;
 
-    if (req.method === 'GET' && urlObj.pathname === '/health') {
+    if (req.method === 'GET' && pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, workspace: WORKSPACE_NAME, version: CLI_VERSION }));
       return;
     }
 
-    const isMcpRoute = urlObj.pathname === '/mcp' || urlObj.pathname.startsWith('/mcp/');
+    // ---------- MCP OAuth 2.1 Discovery Metadata (RFC 9728 / RFC 8414) ----------
+    if (
+      pathname === '/.well-known/oauth-protected-resource' ||
+      pathname === '/.well-known/oauth-protected-resource/mcp' ||
+      pathname === '/.well-known/oauth-authorization-server' ||
+      pathname === '/.well-known/openid-configuration'
+    ) {
+      const discoveryHeaders = {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept, ngrok-skip-browser-warning',
+      };
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, discoveryHeaders);
+        res.end();
+        return;
+      }
+      if (req.method !== 'GET') {
+        res.writeHead(405, discoveryHeaders);
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
+      const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
+      if (pathname.startsWith('/.well-known/oauth-protected-resource')) {
+        res.writeHead(200, discoveryHeaders);
+        res.end(
+          JSON.stringify({
+            resource: \`\${base}/mcp\`,
+            authorization_servers: [base],
+            bearer_methods_supported: ['header'],
+            scopes_supported: ['mcp:tools'],
+          })
+        );
+        return;
+      }
+      res.writeHead(200, discoveryHeaders);
+      res.end(
+        JSON.stringify({
+          issuer: base,
+          authorization_endpoint: \`\${base}/oauth/authorize\`,
+          token_endpoint: \`\${base}/oauth/token\`,
+          registration_endpoint: \`\${base}/oauth/register\`,
+          response_types_supported: ['code'],
+          response_modes_supported: ['query'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+          code_challenge_methods_supported: ['S256'],
+          scopes_supported: ['mcp:tools'],
+        })
+      );
+      return;
+    }
+
+    // ---------- MCP OAuth 2.1 Dynamic Client Registration (RFC 7591) ----------
+    if (pathname === '/oauth/register') {
+      if (!isAllowedOrigin(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_request', error_description: 'Origin not permitted' }));
+        return;
+      }
+      const oauthCors = req.headers.origin
+        ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' }
+        : {};
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...oauthCors,
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, ngrok-skip-browser-warning',
+        });
+        res.end();
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json', ...oauthCors });
+        res.end(JSON.stringify({ error: 'invalid_request' }));
+        return;
+      }
+      let body;
+      try {
+        const raw = await readRawBody(req, 32 * 1024);
+        body = JSON.parse(raw || '{}');
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...oauthCors });
+        res.end(JSON.stringify({ error: 'invalid_client_metadata', error_description: 'Valid JSON body required.' }));
+        return;
+      }
+      pruneOAuthExpired();
+      const rawUris = body && typeof body === 'object' ? body.redirect_uris : null;
+      if (!Array.isArray(rawUris) || rawUris.length === 0 || rawUris.length > 10 || !rawUris.every((u) => isAllowedOAuthRedirectUri(u, false))) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...oauthCors });
+        res.end(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'redirect_uris must contain 1-10 valid HTTPS or loopback URIs.' }));
+        return;
+      }
+      const rawMethod = typeof body.token_endpoint_auth_method === 'string' ? body.token_endpoint_auth_method.trim() : 'none';
+      const tokenMethod = rawMethod === 'client_secret_post' || rawMethod === 'client_secret_basic' ? rawMethod : 'none';
+      const clientName = typeof body.client_name === 'string' && body.client_name.trim() ? body.client_name.trim().slice(0, 120) : 'MCP Client';
+      if (oauthClients.size >= 100) {
+        for (const [id, rec] of oauthClients) {
+          if (!rec.isStaticBuiltin) { oauthClients.delete(id); break; }
+        }
+      }
+      let clientId = \`gp_cli_\${crypto.randomBytes(16).toString('hex')}\`;
+      const clientSecret = tokenMethod === 'none' ? undefined : \`gp_sec_\${crypto.randomBytes(24).toString('hex')}\`;
+      if (SYNC_KEY && tokenMethod === 'none') {
+        const signedClient = signOAuthToken('gp_cli1', 'client', {
+          n: clientName,
+          r: rawUris,
+          m: 'none',
+          iat: Date.now(),
+        });
+        if (signedClient.length <= 1024) {
+          clientId = signedClient;
+        }
+      }
+      oauthClients.set(clientId, { clientId, clientSecret, clientName, redirectUris: rawUris, tokenEndpointAuthMethod: tokenMethod, createdAt: Date.now() });
+      saveOAuthState();
+      const payload = {
+        client_id: clientId,
+        client_id_issued_at: Math.floor(Date.now() / 1000),
+        client_name: clientName,
+        redirect_uris: rawUris,
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: tokenMethod,
+      };
+      if (clientSecret) {
+        payload.client_secret = clientSecret;
+        payload.client_secret_expires_at = 0;
+      }
+      console.log(\`[OAuth] Registered client "\${clientName}" (\${clientId})\`);
+      res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...oauthCors });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    // ---------- MCP OAuth 2.1 Authorization Endpoint (Browser Consent + PKCE S256) ----------
+    if (pathname === '/oauth/authorize') {
+      pruneOAuthExpired();
+      if (req.method === 'GET') {
+        const clientId = String(urlObj.searchParams.get('client_id') || '').trim();
+        const redirectUri = String(urlObj.searchParams.get('redirect_uri') || '').trim();
+        const responseType = String(urlObj.searchParams.get('response_type') || '').trim();
+        const codeChallenge = String(urlObj.searchParams.get('code_challenge') || '').trim();
+        const codeChallengeMethod = String(urlObj.searchParams.get('code_challenge_method') || '').trim();
+        const state = String(urlObj.searchParams.get('state') || '').trim();
+        const scope = sanitizeOAuthScope(urlObj.searchParams.get('scope') || '');
+        const resource = String(urlObj.searchParams.get('resource') || '').trim();
+        const base = resolveDirectBaseUrl(req);
+
+        const client = resolveOAuthClient(clientId);
+        if (!client) {
+          sendOAuthErrorPage(res, '无效的 OAuth 客户端请求', 'Unknown client_id. Register via /oauth/register first.');
+          return;
+        }
+        const redirectOk = client.isStaticBuiltin
+          ? isAllowedOAuthRedirectUri(redirectUri, true)
+          : client.redirectUris.includes(redirectUri);
+        if (!redirectOk) {
+          sendOAuthErrorPage(res, '无效的回调地址', 'redirect_uri does not match this client.');
+          return;
+        }
+        const redirectErr = (errCode, desc) => {
+          const t = new URL(redirectUri);
+          t.searchParams.set('error', errCode);
+          t.searchParams.set('error_description', desc);
+          if (state) t.searchParams.set('state', state);
+          res.writeHead(302, { Location: t.toString(), 'Cache-Control': 'no-store' });
+          res.end();
+        };
+        if (responseType !== 'code') {
+          redirectErr('unsupported_response_type', 'Only response_type=code is supported.');
+          return;
+        }
+        if (!codeChallenge || codeChallenge.length < 32 || codeChallenge.length > 128 || codeChallengeMethod !== 'S256') {
+          redirectErr('invalid_request', 'OAuth 2.1 requires PKCE with code_challenge_method=S256.');
+          return;
+        }
+        if (!isValidOAuthResource(resource, base)) {
+          redirectErr('invalid_target', 'Resource indicator does not match this MCP server.');
+          return;
+        }
+        if (oauthConsents.size >= 100) {
+          const oldest = oauthConsents.keys().next().value;
+          if (oldest) oauthConsents.delete(oldest);
+        }
+        const csrfToken = crypto.randomBytes(24).toString('base64url');
+        const record = {
+          csrfToken,
+          clientId,
+          clientName: client.clientName,
+          redirectUri,
+          codeChallenge,
+          state,
+          scope,
+          resource,
+          expiresAt: Date.now() + CONSENT_TTL_MS,
+        };
+        oauthConsents.set(csrfToken, record);
+        console.log(\`[OAuth] Authorization prompt opened for "\${client.clientName}"\`);
+        sendOAuthConsentPage(res, record);
+        return;
+      }
+
+      if (req.method === 'POST') {
+        let form;
+        try {
+          const raw = await readRawBody(req, 32 * 1024);
+          form = parseFormOrJsonBody(raw, req.headers['content-type']);
+        } catch {
+          sendOAuthErrorPage(res, '请求体无效', '无法解析授权表单数据。');
+          return;
+        }
+        const csrfToken = String(form.csrf_token || '').trim();
+        const decision = String(form.decision || '').trim();
+        const secret = String(form.approval_secret || '').trim();
+        const ip = req.socket?.remoteAddress || 'local';
+        const record = oauthConsents.get(csrfToken);
+        if (!record || record.expiresAt <= Date.now()) {
+          oauthConsents.delete(csrfToken);
+          sendOAuthErrorPage(res, '授权会话已过期', '请回到 Gemini 重新发起连接授权。');
+          return;
+        }
+        if (decision === 'deny') {
+          oauthConsents.delete(csrfToken);
+          const t = new URL(record.redirectUri);
+          t.searchParams.set('error', 'access_denied');
+          t.searchParams.set('error_description', 'User denied the authorization request.');
+          if (record.state) t.searchParams.set('state', record.state);
+          res.writeHead(302, { Location: t.toString(), 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+        if (isApprovalRateLimited(ip)) {
+          sendOAuthConsentPage(res, record, '授权码错误次数过多，请 5 分钟后再试。');
+          return;
+        }
+        const ok =
+          Boolean(secret) &&
+          (timingSafeEqualStr(secret, OAUTH_APPROVAL_CODE) ||
+            timingSafeEqualStr(secret, ACTIVE_TOKEN) ||
+            (Boolean(SYNC_KEY) && timingSafeEqualStr(secret, SYNC_KEY)));
+        if (!ok) {
+          recordApprovalFailure(ip);
+          sendOAuthConsentPage(res, record, '授权码或令牌不正确，请核对本地终端输出后再试。');
+          return;
+        }
+        oauthFailedApprovals.delete(ip);
+        oauthConsents.delete(csrfToken);
+        const code = \`gp_code_\${crypto.randomBytes(24).toString('base64url')}\`;
+        oauthCodes.set(code, {
+          code,
+          clientId: record.clientId,
+          redirectUri: record.redirectUri,
+          codeChallenge: record.codeChallenge,
+          scope: record.scope,
+          resource: record.resource,
+          expiresAt: Date.now() + AUTH_CODE_TTL_MS,
+        });
+        console.log(\`[OAuth] Approved authorization for "\${record.clientName}"\`);
+        const t = new URL(record.redirectUri);
+        t.searchParams.set('code', code);
+        if (record.state) t.searchParams.set('state', record.state);
+        res.writeHead(302, { Location: t.toString(), 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
+    // ---------- MCP OAuth 2.1 Token Endpoint (PKCE S256 + Refresh Rotation) ----------
+    if (pathname === '/oauth/token') {
+      if (!isAllowedOrigin(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_request', error_description: 'Origin not permitted' }));
+        return;
+      }
+      const oauthCors = req.headers.origin
+        ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' }
+        : {};
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...oauthCors,
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, ngrok-skip-browser-warning',
+        });
+        res.end();
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json', ...oauthCors });
+        res.end(JSON.stringify({ error: 'invalid_request' }));
+        return;
+      }
+      const sendTokenErr = (status, error, desc) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache', ...oauthCors });
+        res.end(JSON.stringify({ error, error_description: desc }));
+      };
+      let body;
+      try {
+        const raw = await readRawBody(req, 32 * 1024);
+        body = parseFormOrJsonBody(raw, req.headers['content-type']);
+      } catch {
+        sendTokenErr(400, 'invalid_request', 'Malformed token request body.');
+        return;
+      }
+      pruneOAuthExpired();
+      let clientId = String(body.client_id || '').trim();
+      let clientSecret = String(body.client_secret || '').trim();
+      const authHdr = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      if (authHdr.startsWith('Basic ')) {
+        try {
+          const decoded = Buffer.from(authHdr.slice(6).trim(), 'base64').toString('utf8');
+          const idx = decoded.indexOf(':');
+          if (idx !== -1) {
+            clientId = decodeURIComponent(decoded.slice(0, idx));
+            clientSecret = decodeURIComponent(decoded.slice(idx + 1));
+          }
+        } catch {
+          sendTokenErr(401, 'invalid_client', 'Malformed Basic credentials.');
+          return;
+        }
+      }
+      const base = resolveDirectBaseUrl(req);
+      const grantType = String(body.grant_type || '').trim();
+      const resource = String(body.resource || '').trim();
+      if (!isValidOAuthResource(resource, base)) {
+        sendTokenErr(400, 'invalid_target', 'Resource indicator does not match this MCP server.');
+        return;
+      }
+      if (grantType === 'authorization_code') {
+        const code = String(body.code || '').trim();
+        const codeVerifier = String(body.code_verifier || '').trim();
+        const redirectUri = String(body.redirect_uri || '').trim();
+        if (!code || !codeVerifier) {
+          sendTokenErr(400, 'invalid_request', 'code and PKCE code_verifier are required.');
+          return;
+        }
+        const rec = oauthCodes.get(code);
+        oauthCodes.delete(code);
+        if (!rec || rec.expiresAt <= Date.now()) {
+          sendTokenErr(400, 'invalid_grant', 'Authorization code is invalid or expired.');
+          return;
+        }
+        if (!clientId || clientId !== rec.clientId) {
+          sendTokenErr(400, 'invalid_grant', 'client_id mismatch or missing.');
+          return;
+        }
+        const client = resolveOAuthClient(rec.clientId);
+        if (!client) {
+          sendTokenErr(401, 'invalid_client', 'Unknown client.');
+          return;
+        }
+        if (client.clientSecret && (!clientSecret || !timingSafeEqualStr(clientSecret, client.clientSecret))) {
+          sendTokenErr(401, 'invalid_client', 'Invalid client_secret.');
+          return;
+        }
+        if (redirectUri && redirectUri !== rec.redirectUri) {
+          sendTokenErr(400, 'invalid_grant', 'redirect_uri mismatch.');
+          return;
+        }
+        if (rec.resource && resource && rec.resource.replace(/\\/+$/, '') !== resource.replace(/\\/+$/, '')) {
+          sendTokenErr(400, 'invalid_target', 'resource mismatch with authorization request.');
+          return;
+        }
+        if (!timingSafeEqualStr(sha256Base64Url(codeVerifier), rec.codeChallenge)) {
+          sendTokenErr(400, 'invalid_grant', 'PKCE code_verifier verification failed.');
+          return;
+        }
+        const tokenPayload = issueOAuthTokenPair(rec.clientId, rec.scope, rec.resource || resource);
+        console.log(\`[OAuth] Issued access token for client \${rec.clientId}\`);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache', ...oauthCors });
+        res.end(JSON.stringify(tokenPayload));
+        return;
+      }
+      if (grantType === 'refresh_token') {
+        const rt = String(body.refresh_token || '').trim();
+        if (!rt) {
+          sendTokenErr(400, 'invalid_request', 'refresh_token is required.');
+          return;
+        }
+        let rec = oauthRefreshTokens.get(rt);
+        if (rec) {
+          oauthRefreshTokens.delete(rt);
+          if (rec.jti) revokedRefreshJtis.set(rec.jti, rec.expiresAt);
+        } else if (SYNC_KEY && rt.startsWith('gp_rt1.')) {
+          const p = verifySignedOAuthToken(rt, 'gp_rt1', 'refresh', true);
+          if (p && typeof p.cid === 'string' && typeof p.jti === 'string' && !revokedRefreshJtis.has(p.jti)) {
+            revokedRefreshJtis.set(p.jti, p.exp);
+            if (revokedRefreshJtis.size > 1000) {
+              const oldest = revokedRefreshJtis.keys().next().value;
+              if (oldest) revokedRefreshJtis.delete(oldest);
+            }
+            rec = {
+              token: rt,
+              clientId: p.cid,
+              scope: typeof p.scp === 'string' ? p.scp : 'mcp:tools',
+              resource: typeof p.res === 'string' ? p.res : '',
+              jti: p.jti,
+              expiresAt: p.exp,
+            };
+          }
+        }
+        if (!rec || rec.expiresAt <= Date.now()) {
+          sendTokenErr(400, 'invalid_grant', 'Refresh token is invalid or expired.');
+          return;
+        }
+        if (clientId && clientId !== rec.clientId) {
+          sendTokenErr(400, 'invalid_grant', 'client_id mismatch.');
+          return;
+        }
+        const client = resolveOAuthClient(rec.clientId);
+        if (client?.clientSecret && (!clientSecret || !timingSafeEqualStr(clientSecret, client.clientSecret))) {
+          sendTokenErr(401, 'invalid_client', 'Invalid client_secret.');
+          return;
+        }
+        const tokenPayload = issueOAuthTokenPair(rec.clientId, rec.scope, rec.resource || resource);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache', ...oauthCors });
+        res.end(JSON.stringify(tokenPayload));
+        return;
+      }
+      sendTokenErr(400, 'unsupported_grant_type', 'Supported grant_types: authorization_code, refresh_token.');
+      return;
+    }
+
+    const isMcpRoute = pathname === '/mcp' || pathname.startsWith('/mcp/');
     if (!isMcpRoute) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
@@ -1192,7 +2342,7 @@ function startLocalDirectMode() {
       ? {
           'Access-Control-Allow-Origin': req.headers.origin,
           Vary: 'Origin',
-          'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+          'Access-Control-Expose-Headers': 'Mcp-Session-Id, WWW-Authenticate',
         }
       : {};
 
@@ -1200,15 +2350,20 @@ function startLocalDirectMode() {
       res.writeHead(204, {
         ...corsOriginHeaders,
         'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept, ngrok-skip-browser-warning',
       });
       res.end();
       return;
     }
 
     if (!verifyRequestAuth(req, urlObj)) {
-      res.writeHead(401, { 'Content-Type': 'application/json', ...corsOriginHeaders });
-      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized MCP token' } }));
+      const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
+      res.writeHead(401, {
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': \`Bearer realm="GeminiPro MCP", resource_metadata="\${base}/.well-known/oauth-protected-resource"\`,
+        ...corsOriginHeaders,
+      });
+      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
       return;
     }
 
@@ -1318,7 +2473,11 @@ function startLocalDirectMode() {
       if (method === 'resources/list') return { isNotification: false, headers: {}, payload: { jsonrpc: '2.0', id, result: { resources: [] } } };
       if (method === 'resources/templates/list') return { isNotification: false, headers: {}, payload: { jsonrpc: '2.0', id, result: { resourceTemplates: [] } } };
       if (method === 'prompts/list') return { isNotification: false, headers: {}, payload: { jsonrpc: '2.0', id, result: { prompts: [] } } };
-      if (method === 'tools/list') return { isNotification: false, headers: {}, payload: { jsonrpc: '2.0', id, result: { tools: getVisibleTools() } } };
+      if (method === 'tools/list') {
+        const visibleTools = getVisibleTools();
+        console.log(\`[MCP] <- tools/list (\${visibleTools.length} tools)\`);
+        return { isNotification: false, headers: {}, payload: { jsonrpc: '2.0', id, result: { tools: visibleTools } } };
+      }
       if (method === 'tools/call') {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
@@ -1409,23 +2568,34 @@ function startLocalDirectMode() {
       console.log(\`  Git Branch: \${getGitBranch()}\`);
       console.log(\`  Policy    : readOnly=\${policy.readOnly} | shellMode=\${policy.shellMode} | urlToken=\${policy.allowUrlToken}\`);
       console.log('------------------------------------------------------------------');
-      console.log(\`  Local Endpoint (Header Auth): http://127.0.0.1:\${port}/mcp\`);
-      console.log(\`  Bearer Token                : \${ACTIVE_TOKEN}\`);
+      console.log(\`  Local Endpoint (OAuth 2.1 / Header): http://127.0.0.1:\${port}/mcp\`);
+      console.log(\`  OAuth Approval Code (Gemini Web)   : \${OAUTH_APPROVAL_CODE}\`);
+      if (SYNC_KEY) {
+        console.log('  Multi-Device OAuth Sync            : ENABLED (stateless HMAC-SHA256, zero file copy)');
+      }
+      console.log(\`  Bearer Token                       : \${ACTIVE_TOKEN}\`);
       if (policy.allowUrlToken) {
-        console.log(\`  Local Endpoint (URL Token)  : http://127.0.0.1:\${port}/mcp/\${ACTIVE_TOKEN}\`);
+        console.log(\`  Local Endpoint (URL Token)         : http://127.0.0.1:\${port}/mcp/\${ACTIVE_TOKEN}\`);
       }
       console.log('==================================================================');
-      console.log('  Security tip: Never share your token URL. Press Ctrl+C to shut down immediately.');
+      console.log('  Security tip: Never share your approval code or token. Press Ctrl+C to shut down.');
       console.log('');
 
-      if (!cli.noTunnel) {
-        launchCloudflared(port);
+      if (!cli.noTunnel && cli.tunnel !== 'none') {
+        startTunnel(port);
       }
     });
   }
 
   let activeTunnel = null;
+  const tunnelPollTimers = [];
+  const clearTunnelPollTimers = () => {
+    while (tunnelPollTimers.length > 0) {
+      clearTimeout(tunnelPollTimers.pop());
+    }
+  };
   const shutdownDirect = () => {
+    clearTunnelPollTimers();
     if (activeTunnel) {
       try { activeTunnel.kill('SIGTERM'); } catch {}
     }
@@ -1435,7 +2605,180 @@ function startLocalDirectMode() {
   process.on('SIGINT', shutdownDirect);
   process.on('SIGTERM', shutdownDirect);
 
-  function launchCloudflared(port) {
+  function printPublicEndpoint(publicBase, providerName) {
+    const cleanBase = publicBase.replace(/\\/+$/, '');
+    activePublicBase = cleanBase;
+    console.log('');
+    console.log(\`>>> PUBLIC HTTPS ENDPOINT READY FOR GEMINI WEB (\${providerName}) <<<\`);
+    console.log(\`  MCP Server URL (OAuth 2.1): \${cleanBase}/mcp\`);
+    console.log(\`  OAuth Approval Code       : \${OAUTH_APPROVAL_CODE}\`);
+    console.log(\`  Bearer Token (CLI/Header) : \${ACTIVE_TOKEN}\`);
+    if (policy.allowUrlToken) {
+      console.log(\`  Quick Paste URL (Legacy)  : \${cleanBase}/mcp/\${ACTIVE_TOKEN}\`);
+    }
+    if (providerName === 'ngrok' && !cli.ngrokDomain) {
+      console.log('  Tip: Pass --ngrok-domain <your-static.ngrok-free.app> to keep the MCP URL fixed across restarts.');
+    }
+    console.log('');
+  }
+
+  function printMissingTunnelHint(mode) {
+    if (mode === 'ngrok') {
+      console.warn('[Tunnel] ngrok was not found in PATH.');
+      console.warn('  Install ngrok & configure your authtoken:');
+      console.warn('    macOS  : brew install ngrok/ngrok/ngrok');
+      console.warn('    Windows: winget install ngrok.ngrok');
+      console.warn('    Linux  : https://ngrok.com/download');
+      console.warn('    Auth   : ngrok config add-authtoken <YOUR_NGROK_TOKEN>');
+      return;
+    }
+    if (mode === 'cloudflared') {
+      console.warn('[Tunnel] cloudflared was not found in PATH.');
+      console.warn('  Install it quickly:');
+      console.warn('    macOS  : brew install cloudflared');
+      console.warn('    Windows: winget install Cloudflare.cloudflared');
+      console.warn('    Linux  : https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/');
+      console.warn('  Or use ngrok (--tunnel ngrok --ngrok-domain <your.ngrok-free.app>) or Cloud Relay (--relay <wss-url>).');
+      return;
+    }
+    console.warn('[Tunnel] Neither cloudflared nor ngrok was found in PATH.');
+    console.warn('  Install ngrok (supports free static domain):');
+    console.warn('    macOS  : brew install ngrok/ngrok/ngrok');
+    console.warn('    Windows: winget install ngrok.ngrok');
+    console.warn('    Auth   : ngrok config add-authtoken <YOUR_NGROK_TOKEN>');
+    console.warn('  Or install cloudflared (zero-signup quick tunnel):');
+    console.warn('    macOS  : brew install cloudflared');
+    console.warn('    Windows: winget install Cloudflare.cloudflared');
+    console.warn('  Or run GeminiPro in Cloud Relay mode with --relay <wss-url> --token <token>.');
+  }
+
+  function launchNgrok(port, options = {}) {
+    const { fromAutoFallback = false } = options;
+    const domainNote = cli.ngrokDomain ? \` (static domain: \${cli.ngrokDomain})\` : '';
+    console.log(\`[Tunnel] Starting ngrok HTTPS tunnel\${domainNote}...\`);
+    const ngrokArgs = ['http', \`http://127.0.0.1:\${port}\`, '--log=stdout', '--log-format=json'];
+    if (cli.ngrokDomain) {
+      ngrokArgs.push(\`--domain=\${cli.ngrokDomain}\`);
+    }
+    const tunnel = spawn('ngrok', ngrokArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    activeTunnel = tunnel;
+
+    let printed = false;
+    let exited = false;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+
+    const announceOnce = (url) => {
+      if (printed || !url) return;
+      printed = true;
+      clearTunnelPollTimers();
+      printPublicEndpoint(url, 'ngrok');
+    };
+
+    const handleNgrokLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const entry = JSON.parse(trimmed);
+        if (typeof entry.url === 'string' && /^https:\\/\\/[a-zA-Z0-9.-]+/i.test(entry.url)) {
+          announceOnce(entry.url);
+          return;
+        }
+        if (entry.err && (entry.lvl === 'eror' || entry.lvl === 'crit' || entry.lvl === 'error')) {
+          console.error(\`[Tunnel] ngrok error: \${entry.err}\`);
+          if (String(entry.err).includes('ERR_NGROK_4018') || /authtoken/i.test(String(entry.err))) {
+            console.error('  Run: ngrok config add-authtoken <YOUR_NGROK_TOKEN>');
+          } else if (String(entry.err).includes('ERR_NGROK_334')) {
+            console.error('  That static domain is already online in another ngrok process.');
+          }
+          return;
+        }
+      } catch {
+        // Not JSON; fall through to plain-text URL extraction
+      }
+
+      const ngrokUrlMatch = trimmed.match(/https:\\/\\/[a-z0-9.-]+\\.ngrok(?:-[a-z0-9-]+)?\\.(?:app|dev|io|pro)/i);
+      if (ngrokUrlMatch) {
+        announceOnce(ngrokUrlMatch[0]);
+        return;
+      }
+      if (cli.ngrokDomain && trimmed.includes(\`https://\${cli.ngrokDomain}\`)) {
+        announceOnce(\`https://\${cli.ngrokDomain}\`);
+      }
+    };
+
+    const consumeStream = (isStderr) => (chunk) => {
+      const text = chunk.toString('utf8');
+      if (isStderr) {
+        stderrBuf += text;
+        const lines = stderrBuf.split(/\\r?\\n/);
+        stderrBuf = lines.pop() || '';
+        for (const l of lines) handleNgrokLine(l);
+      } else {
+        stdoutBuf += text;
+        const lines = stdoutBuf.split(/\\r?\\n/);
+        stdoutBuf = lines.pop() || '';
+        for (const l of lines) handleNgrokLine(l);
+      }
+    };
+
+    tunnel.stdout.on('data', consumeStream(false));
+    tunnel.stderr.on('data', consumeStream(true));
+
+    // Fallback check against ngrok's local API in case log format differs across versions
+    const pollNgrokApi = (delayMs) => {
+      const timer = setTimeout(() => {
+        if (printed || exited) return;
+        const req = http.get('http://127.0.0.1:4040/api/tunnels', { timeout: 1200 }, (res) => {
+          let body = '';
+          res.on('data', (d) => { body += d.toString('utf8'); });
+          res.on('end', () => {
+            if (printed) return;
+            try {
+              const data = JSON.parse(body);
+              const tunnels = Array.isArray(data.tunnels) ? data.tunnels : [];
+              const targetAddr = \`127.0.0.1:\${port}\`;
+              const matched =
+                tunnels.find((t) => typeof t.public_url === 'string' && t.public_url.startsWith('https://') && String(t.config?.addr || '').includes(targetAddr)) ||
+                tunnels.find((t) => typeof t.public_url === 'string' && t.public_url.startsWith('https://'));
+              if (matched?.public_url) {
+                announceOnce(matched.public_url);
+              }
+            } catch {}
+          });
+        });
+        req.on('error', () => {});
+        req.on('timeout', () => { try { req.destroy(); } catch {} });
+      }, delayMs);
+      timer.unref();
+      tunnelPollTimers.push(timer);
+    };
+    pollNgrokApi(1800);
+    pollNgrokApi(4200);
+
+    tunnel.on('exit', (code) => {
+      exited = true;
+      clearTunnelPollTimers();
+      if (!printed && code && code !== 0) {
+        console.warn(\`[Tunnel] ngrok exited with code \${code}. Check your authtoken or domain configuration.\`);
+      }
+    });
+
+    tunnel.on('error', (err) => {
+      exited = true;
+      clearTunnelPollTimers();
+      if (err && err.code === 'ENOENT') {
+        printMissingTunnelHint(fromAutoFallback ? 'both' : 'ngrok');
+      } else {
+        console.error('[Tunnel] Failed to start ngrok:', err?.message || err);
+      }
+    });
+  }
+
+  function launchCloudflared(port, options = {}) {
+    const { fallbackToNgrok = false } = options;
     console.log('[Tunnel] Starting Cloudflare Quick Tunnel (cloudflared)...');
     const tunnel = spawn('cloudflared', ['tunnel', '--url', \`http://127.0.0.1:\${port}\`, '--no-autoupdate'], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1448,29 +2791,31 @@ function startLocalDirectMode() {
       const match = text.match(/https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com/i);
       if (match && !printed) {
         printed = true;
-        const publicBase = match[0];
-        console.log('');
-        console.log('>>> PUBLIC HTTPS ENDPOINT READY FOR GEMINI WEB <<<');
-        console.log(\`  Recommended (Header Auth): \${publicBase}/mcp\`);
-        console.log(\`  Authorization Header     : Bearer \${ACTIVE_TOKEN}\`);
-        if (policy.allowUrlToken) {
-          console.log(\`  Quick Paste URL          : \${publicBase}/mcp/\${ACTIVE_TOKEN}\`);
-        }
-        console.log('');
+        printPublicEndpoint(match[0], 'cloudflared');
       }
     };
 
     tunnel.stdout.on('data', handleOutput);
     tunnel.stderr.on('data', handleOutput);
 
-    tunnel.on('error', () => {
-      console.warn('[Tunnel] cloudflared was not found in PATH.');
-      console.warn('  Install it quickly:');
-      console.warn('    macOS  : brew install cloudflared');
-      console.warn('    Windows: winget install Cloudflare.cloudflared');
-      console.warn('    Linux  : https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/');
-      console.warn('  Or run GeminiPro in Cloud Relay mode with --relay <wss-url> --token <token>.');
+    tunnel.on('error', (err) => {
+      if (fallbackToNgrok && err && err.code === 'ENOENT') {
+        console.log('[Tunnel] cloudflared not found in PATH, falling back to ngrok...');
+        launchNgrok(port, { fromAutoFallback: true });
+        return;
+      }
+      printMissingTunnelHint('cloudflared');
     });
+  }
+
+  function startTunnel(port) {
+    if (cli.tunnel === 'ngrok') {
+      launchNgrok(port);
+    } else if (cli.tunnel === 'cloudflared') {
+      launchCloudflared(port);
+    } else if (cli.tunnel === 'auto') {
+      launchCloudflared(port, { fallbackToNgrok: true });
+    }
   }
 
   listenWithFallback(cli.port);
