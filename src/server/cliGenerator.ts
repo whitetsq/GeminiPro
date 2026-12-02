@@ -58,7 +58,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.2.1';
+const CLI_VERSION = '1.2.2';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
 const SAFE_ENV_KEYS = [
@@ -851,22 +851,22 @@ async function executeTool(toolName, args = {}) {
       if (getGitBranch() === 'not-a-git-repo') {
         return { text: 'Current workspace is not a Git repository (no .git directory found).' };
       }
-      const baseGitArgs = ['-c', 'core.quotePath=false', 'diff'];
+      // --literal-pathspecs prevents Git from interpreting filenames or args.path as globs/pathspec magic
+      const baseGitArgs = ['--literal-pathspecs', '-c', 'core.quotePath=false', 'diff'];
       if (args.staged) baseGitArgs.push('--cached');
       try {
+        const scopeArgs = [];
         if (typeof args.path === 'string' && args.path.trim()) {
-          const { relPath } = resolveSafePath(args.path);
-          const out = execFileSync('git', [...baseGitArgs, '--', relPath], {
-            cwd: ROOT_REAL,
-            encoding: 'utf8',
-            maxBuffer: 2 * 1024 * 1024,
-          });
-          return { text: out.trim().slice(0, policy.maxOutputBytes || 65536) || '(no git diff)' };
+          const { relPath } = resolveSafePath(args.path, { allowMissing: true });
+          if (relPath && relPath !== '.') {
+            scopeArgs.push('--', relPath);
+          }
         }
 
-        // Fail-closed: enumerate changed paths with NUL-delimited --name-status -z first,
-        // drop any protected paths (including rename/copy source & target), then diff only safe files.
-        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z'], {
+        // Unified fail-closed pipeline for file, directory, and full-repo diffs:
+        // enumerate changed paths with NUL-delimited --name-status -z first,
+        // drop any protected paths (including rename/copy source & target), then diff only safe literal files.
+        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z', ...scopeArgs], {
           cwd: ROOT_REAL,
           encoding: 'utf8',
           maxBuffer: 2 * 1024 * 1024,
@@ -1256,23 +1256,18 @@ function startLocalDirectMode() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26 session validation (strictly enforced on non-pure-initialize requests & mixed batches)
+    // Streamable HTTP 2025-03-26: ANY request carrying an unknown/terminated Mcp-Session-Id MUST return 404
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : '';
-    const isPureInitRequest =
-      !Array.isArray(parsedBody) &&
-      parsedBody &&
-      typeof parsedBody === 'object' &&
-      parsedBody.method === 'initialize';
 
-    if (sessionHeader && !isPureInitRequest && !activeSessions.has(sessionHeader)) {
+    if (sessionHeader && !activeSessions.has(sessionHeader)) {
       res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(
         JSON.stringify({
           jsonrpc: '2.0',
           id: null,
-          error: { code: -32000, message: 'Session not found or terminated. Call initialize to start a new session.' },
+          error: { code: -32000, message: 'Session not found or terminated. Call initialize without Mcp-Session-Id to start a new session.' },
         })
       );
       return;

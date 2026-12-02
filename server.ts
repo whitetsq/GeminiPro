@@ -430,7 +430,7 @@ async function handleMcpJsonRpc(
         },
         serverInfo: {
           name: 'GeminiPro MCP Bridge',
-          version: '1.2.1',
+          version: '1.2.2',
         },
       },
     };
@@ -774,12 +774,75 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     next();
   });
+  const extraAllowedOrigins = new Set(
+    (process.env.GEMINIPRO_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  function isAllowedMcpOrigin(req: Request): boolean {
+    const originHeader = req.headers.origin;
+    if (!originHeader) return true; // Non-browser server/CLI clients omit Origin
+    let parsed: URL;
+    try {
+      parsed = new URL(originHeader);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const hostHeader = (
+      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.get('host') ||
+      ''
+    ).toLowerCase();
+    if (hostHeader && parsed.host.toLowerCase() === hostHeader) return true;
+    const h = parsed.hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      h === 'gemini.google.com' ||
+      h === 'aistudio.google.com'
+    ) {
+      return true;
+    }
+    return extraAllowedOrigins.has(parsed.origin.toLowerCase());
+  }
+
+  function applyMcpCorsHeaders(req: Request, res: Response) {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    }
+  }
+
   app.use(express.json({ limit: '2mb' }));
 
-  // Clean JSON syntax error handling (returns JSON-RPC -32700 on /mcp routes)
+  // Clean JSON syntax & payload error handling (applies MCP Origin/CORS checks before returning JSON-RPC errors)
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+    const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
+    if ((err instanceof SyntaxError && status === 400) || status === 413) {
       if (req.path === '/mcp' || req.path.startsWith('/mcp/')) {
+        if (!isAllowedMcpOrigin(req)) {
+          res.status(403).json({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32003, message: 'Forbidden: Origin header is not permitted.' },
+          });
+          return;
+        }
+        applyMcpCorsHeaders(req, res);
+        if (status === 413) {
+          res.status(413).json({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Payload too large (max 2MB).' },
+          });
+          return;
+        }
         res.status(400).json({
           jsonrpc: '2.0',
           id: null,
@@ -787,7 +850,9 @@ async function startServer() {
         });
         return;
       }
-      res.status(400).json({ error: 'Invalid JSON request body.' });
+      res.status(status === 413 ? 413 : 400).json({
+        error: status === 413 ? 'Request body too large.' : 'Invalid JSON request body.',
+      });
       return;
     }
     next(err);
@@ -798,7 +863,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.2.1',
+      version: '1.2.2',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
@@ -976,51 +1041,6 @@ async function startServer() {
   });
 
   // ---------- MCP Streamable HTTP Endpoints (For Gemini Web & External MCP Clients) ----------
-  const extraAllowedOrigins = new Set(
-    (process.env.GEMINIPRO_ALLOWED_ORIGINS || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean)
-  );
-
-  function isAllowedMcpOrigin(req: Request): boolean {
-    const originHeader = req.headers.origin;
-    if (!originHeader) return true; // Non-browser server/CLI clients omit Origin
-    let parsed: URL;
-    try {
-      parsed = new URL(originHeader);
-    } catch {
-      return false;
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const hostHeader = (
-      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
-      req.get('host') ||
-      ''
-    ).toLowerCase();
-    if (hostHeader && parsed.host.toLowerCase() === hostHeader) return true;
-    const h = parsed.hostname.toLowerCase();
-    if (
-      h === 'localhost' ||
-      h === '127.0.0.1' ||
-      h === '::1' ||
-      h === '[::1]' ||
-      h === 'gemini.google.com' ||
-      h === 'aistudio.google.com'
-    ) {
-      return true;
-    }
-    return extraAllowedOrigins.has(parsed.origin.toLowerCase());
-  }
-
-  function applyMcpCorsHeaders(req: Request, res: Response) {
-    if (req.headers.origin) {
-      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
-    }
-  }
-
   function verifyMcpRequestToken(req: Request, pathToken?: string): boolean {
     const bearer = extractBearerToken(req);
     if (bearer && timingSafeEqualString(bearer, store.token)) {
@@ -1067,22 +1087,18 @@ async function startServer() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26: validate Mcp-Session-Id for all non-pure-initialize requests (including mixed batches)
+    // Streamable HTTP 2025-03-26: ANY request carrying an unknown/terminated Mcp-Session-Id MUST return 404
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : '';
-    const isPureInitRequest =
-      !Array.isArray(req.body) &&
-      typeof req.body === 'object' &&
-      (req.body as Record<string, unknown>).method === 'initialize';
 
-    if (sessionHeader && !isPureInitRequest && !store.mcpSessions.has(sessionHeader)) {
+    if (sessionHeader && !store.mcpSessions.has(sessionHeader)) {
       res.status(404).json({
         jsonrpc: '2.0',
         id: null,
         error: {
           code: -32000,
-          message: 'Session not found or terminated. Call initialize to start a new session.',
+          message: 'Session not found or terminated. Call initialize without Mcp-Session-Id to start a new session.',
         },
       });
       return;

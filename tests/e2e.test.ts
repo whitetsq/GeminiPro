@@ -260,9 +260,11 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
 
     fs.writeFileSync(path.join(workspaceDir, 'README.md'), '# Test Repo\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, 'crlf.txt'), 'alpha=1\r\nbeta=2\r\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '[literal].txt'), 'literal=1\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '.env'), 'SECRET=oldsecret\n', 'utf8');
     fs.mkdirSync(path.join(workspaceDir, '中文 目录'), { recursive: true });
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', '.env.local'), 'UNICODE_SECRET=initial\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'note.txt'), 'note=old\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '.env.staged'), 'STAGED_RENAME_SECRET=must_stay_hidden\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, 'binary.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
     fs.writeFileSync(path.join(outsideDir, 'outside.txt'), 'DO_NOT_READ', 'utf8');
@@ -291,21 +293,25 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       }
     }
 
-    // Initialize a real git repo — intentionally track .env, Unicode-path .env.local, and a renamed sensitive file
+    // Initialize a real git repo — intentionally track .env, Unicode-path .env.local, literal glob-char file, and a renamed sensitive file
     execFileSync('git', ['init', '-q'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.email', 'test@geminipro.local'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.name', 'GeminiPro Test'], { cwd: workspaceDir });
-    execFileSync('git', ['add', 'README.md', 'crlf.txt', '.env', '中文 目录/.env.local', '.env.staged'], {
-      cwd: workspaceDir,
-    });
+    execFileSync(
+      'git',
+      ['add', 'README.md', 'crlf.txt', '[literal].txt', '.env', '中文 目录/.env.local', '中文 目录/note.txt', '.env.staged'],
+      { cwd: workspaceDir }
+    );
     execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: workspaceDir });
-    // Modify .env and Unicode/space-path .env.local so default Git core.quotePath would quote/escape the path
+    // Modify .env, Unicode/space-path .env.local + note.txt, and [literal].txt
     fs.writeFileSync(path.join(workspaceDir, '.env'), 'SECRET=topsecret_must_never_leak\n', 'utf8');
     fs.writeFileSync(
       path.join(workspaceDir, '中文 目录', '.env.local'),
       'UNICODE_SECRET=quoted_unicode_secret_must_never_leak\n',
       'utf8'
     );
+    fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'note.txt'), 'note=updated_safe\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '[literal].txt'), 'literal=2\n', 'utf8');
     // Stage a rename of a sensitive file to a normal filename to verify rename source filtering
     execFileSync('git', ['mv', '.env.staged', 'renamed-from-secret.txt'], { cwd: workspaceDir });
 
@@ -357,9 +363,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.2.1), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.2.2), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.2\.1/);
+    assert.match(versionOut, /geminipro v1\.2\.2/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -505,6 +511,14 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(staleSessionPost.status, 404);
     assert.equal(staleSessionPost.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
 
+    // Single initialize carrying a terminated Mcp-Session-Id MUST ALSO return 404 WITH CORS headers
+    const staleSingleInit = await mcpCall(
+      { jsonrpc: '2.0', id: 131, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+      { sessionId: sid, origin: 'https://gemini.google.com' }
+    );
+    assert.equal(staleSingleInit.status, 404);
+    assert.equal(staleSingleInit.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
     // Mixed batch containing initialize + ping with terminated session -> 404
     const staleMixedBatch = await mcpCall(
       [
@@ -582,13 +596,32 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(patchRes.isError, false);
     assert.equal(fs.readFileSync(path.join(workspaceDir, 'crlf.txt'), 'utf8'), 'alpha=1\r\nbeta=200\r\n');
 
-    // 6. Full-repo git_diff (no path arg) MUST include crlf.txt AND redact BOTH .env and quoted Unicode/space .env.local
+    // 6. Full-repo git_diff (no path arg) MUST include crlf.txt & [literal].txt AND redact BOTH .env and quoted Unicode/space .env.local
     const fullDiff = await callTool('git_diff', {});
     assert.equal(fullDiff.isError, false);
     assert.match(fullDiff.content[0].text, /\+beta=200/);
+    assert.match(fullDiff.content[0].text, /\+literal=2/);
     assert.ok(!fullDiff.content[0].text.includes('topsecret_must_never_leak'));
     assert.ok(!fullDiff.content[0].text.includes('quoted_unicode_secret_must_never_leak'));
     assert.match(fullDiff.content[0].text, /2 protected sensitive file diff\(s\) omitted/i);
+
+    // 6b. Directory-scoped git_diff (path: '中文 目录' and path: '.') MUST ALSO filter sensitive files inside the directory
+    const dirDiff = await callTool('git_diff', { path: '中文 目录' });
+    assert.equal(dirDiff.isError, false);
+    assert.match(dirDiff.content[0].text, /\+note=updated_safe/);
+    assert.ok(!dirDiff.content[0].text.includes('quoted_unicode_secret_must_never_leak'));
+    assert.match(dirDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+
+    const rootDotDiff = await callTool('git_diff', { path: '.' });
+    assert.equal(rootDotDiff.isError, false);
+    assert.ok(!rootDotDiff.content[0].text.includes('topsecret_must_never_leak'));
+    assert.ok(!rootDotDiff.content[0].text.includes('quoted_unicode_secret_must_never_leak'));
+    assert.match(rootDotDiff.content[0].text, /2 protected sensitive file diff\(s\) omitted/i);
+
+    // 6c. Single literal glob-char filename works cleanly with --literal-pathspecs
+    const literalFileDiff = await callTool('git_diff', { path: '[literal].txt' });
+    assert.equal(literalFileDiff.isError, false);
+    assert.match(literalFileDiff.content[0].text, /\+literal=2/);
 
     // 7. Staged git_diff MUST redact staged rename from .env.staged -> renamed-from-secret.txt
     const stagedDiff = await callTool('git_diff', { staged: true });
@@ -865,7 +898,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.2.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.2.2, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -874,17 +907,25 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.2.1');
+    assert.equal(health.version, '1.2.2');
 
-    // Malformed JSON to /mcp returns JSON-RPC -32700 instead of HTML
+    // Malformed JSON to /mcp returns JSON-RPC -32700 WITH CORS headers for allowed origins and 403 for untrusted origins
     const badRes = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: 'https://gemini.google.com' },
       body: '{invalid-json',
     });
     assert.equal(badRes.status, 400);
+    assert.equal(badRes.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
     const badJson = (await badRes.json()) as { error: { code: number } };
     assert.equal(badJson.error.code, -32700);
+
+    const badEvilOrigin = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: '{invalid-json',
+    });
+    assert.equal(badEvilOrigin.status, 403);
 
     // Verify external /mcp NEVER falls back to Demo Sandbox when CLI is offline, while Inspector DOES
     const state0 = (await (await fetch(`${base}/api/state`)).json()) as { token: string; demoSandboxEnabled: boolean };
@@ -983,6 +1024,20 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     });
     assert.equal(postAfterDel.status, 404);
     assert.equal(postAfterDel.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    // Single initialize carrying a terminated Mcp-Session-Id MUST return 404 WITH CORS headers
+    const singleInitAfterDel = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${state0.token}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 51, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    });
+    assert.equal(singleInitAfterDel.status, 404);
+    assert.equal(singleInitAfterDel.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
 
     // Mixed batch containing initialize + ping with terminated session -> 404 WITH CORS headers
     const mixedBatchAfterDel = await fetch(`${base}/mcp`, {
