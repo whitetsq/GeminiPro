@@ -25,6 +25,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 const ALLOW_UNAUTHENTICATED = process.argv.includes('--allow-unauthenticated');
+const REQUIRE_AUTH_IN_PROD = IS_PROD && !ALLOW_UNAUTHENTICATED;
 const SHELL_RANK: Record<SecurityPolicy['shellMode'], number> = {
   disabled: 0,
   allowlist: 1,
@@ -48,10 +49,12 @@ function hashPasscode(passcode: string, saltHex?: string): { hashHex: string; sa
 class ConsoleAuthManager {
   private claimedHash: { hashHex: string; saltHex: string } | null = null;
   private envLocked = false;
+  private readonly requireAuth: boolean;
   private validSessions = new Set<string>();
   private failedAttempts = new Map<string, { count: number; resetAt: number }>();
 
-  constructor() {
+  constructor(requireAuth = false) {
+    this.requireAuth = requireAuth;
     const envPass = (process.env.GEMINIPRO_ADMIN_PASSCODE || '').trim();
     if (envPass.length >= 6 && !/^MY_|^change-me/i.test(envPass)) {
       this.claimedHash = hashPasscode(envPass);
@@ -68,7 +71,7 @@ class ConsoleAuthManager {
   }
 
   isEnvLocked(): boolean {
-    return this.envLocked;
+    return this.envLocked || this.requireAuth;
   }
 
   private addSession(token: string) {
@@ -114,7 +117,7 @@ class ConsoleAuthManager {
       throw new Error('口令长度至少需要 6 位字符。');
     }
     this.claimedHash = hashPasscode(trimmed);
-    this.envLocked = false;
+    // Preserve envLocked & requireAuth invariants across passcode rotations
     this.validSessions.clear();
     const sessionToken = crypto.randomBytes(32).toString('hex');
     this.addSession(sessionToken);
@@ -159,6 +162,9 @@ class ConsoleAuthManager {
   }
 
   disableLock() {
+    if (this.requireAuth) {
+      throw new Error('生产模式强制启用控制台口令保护，运行期间无法关闭。');
+    }
     if (this.envLocked) {
       throw new Error('口令锁由环境变量 GEMINIPRO_ADMIN_PASSCODE 控制，无法在界面关闭。');
     }
@@ -353,7 +359,7 @@ class BridgeStore {
   }
 }
 
-const consoleAuth = new ConsoleAuthManager();
+const consoleAuth = new ConsoleAuthManager(REQUIRE_AUTH_IN_PROD);
 const store = new BridgeStore();
 
 function resolvePublicBaseUrl(req: Request): string {
@@ -424,7 +430,7 @@ async function handleMcpJsonRpc(
         },
         serverInfo: {
           name: 'GeminiPro MCP Bridge',
-          version: '1.2.0',
+          version: '1.2.1',
         },
       },
     };
@@ -792,7 +798,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.2.0',
+      version: '1.2.1',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
@@ -1007,6 +1013,14 @@ async function startServer() {
     return extraAllowedOrigins.has(parsed.origin.toLowerCase());
   }
 
+  function applyMcpCorsHeaders(req: Request, res: Response) {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    }
+  }
+
   function verifyMcpRequestToken(req: Request, pathToken?: string): boolean {
     const bearer = extractBearerToken(req);
     if (bearer && timingSafeEqualString(bearer, store.token)) {
@@ -1027,6 +1041,7 @@ async function startServer() {
       });
       return;
     }
+    applyMcpCorsHeaders(req, res);
 
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
@@ -1052,15 +1067,16 @@ async function startServer() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26: validate Mcp-Session-Id for non-initialize requests
+    // Streamable HTTP 2025-03-26: validate Mcp-Session-Id for all non-pure-initialize requests (including mixed batches)
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : '';
-    const isInitRequest = Array.isArray(req.body)
-      ? req.body.some((item) => item && typeof item === 'object' && (item as Record<string, unknown>).method === 'initialize')
-      : (req.body as Record<string, unknown>).method === 'initialize';
+    const isPureInitRequest =
+      !Array.isArray(req.body) &&
+      typeof req.body === 'object' &&
+      (req.body as Record<string, unknown>).method === 'initialize';
 
-    if (sessionHeader && !isInitRequest && !store.mcpSessions.has(sessionHeader)) {
+    if (sessionHeader && !isPureInitRequest && !store.mcpSessions.has(sessionHeader)) {
       res.status(404).json({
         jsonrpc: '2.0',
         id: null,
@@ -1073,11 +1089,7 @@ async function startServer() {
     }
 
     const sendMcpPayload = (status: number, headers: Record<string, string>, body: unknown) => {
-      if (req.headers.origin) {
-        res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
-        res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
-      }
+      applyMcpCorsHeaders(req, res);
       for (const [k, v] of Object.entries(headers)) {
         res.setHeader(k, v);
       }
@@ -1146,6 +1158,7 @@ async function startServer() {
       res.status(403).json({ error: 'Forbidden: invalid Origin' });
       return;
     }
+    applyMcpCorsHeaders(req, res);
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
       res.status(401).json({ error: 'Unauthorized' });
@@ -1169,9 +1182,15 @@ async function startServer() {
       res.status(403).json({ error: 'Forbidden: invalid Origin' });
       return;
     }
+    applyMcpCorsHeaders(req, res);
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
     if (!verifyMcpRequestToken(req, pathToken)) {
       res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+    if (sid && !store.mcpSessions.has(sid)) {
+      res.status(404).json({ error: 'Session not found or terminated. Call initialize to start a new session.' });
       return;
     }
     res.setHeader('Allow', 'POST, DELETE, OPTIONS');
@@ -1185,13 +1204,9 @@ async function startServer() {
       res.status(403).end();
       return;
     }
-    if (req.headers.origin) {
-      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
-      res.setHeader('Vary', 'Origin');
-    }
+    applyMcpCorsHeaders(req, res);
     res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, Accept');
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
     res.status(204).end();
   };
 

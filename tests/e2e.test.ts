@@ -261,10 +261,24 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     fs.writeFileSync(path.join(workspaceDir, 'README.md'), '# Test Repo\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, 'crlf.txt'), 'alpha=1\r\nbeta=2\r\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '.env'), 'SECRET=oldsecret\n', 'utf8');
+    fs.mkdirSync(path.join(workspaceDir, '中文 目录'), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, '中文 目录', '.env.local'), 'UNICODE_SECRET=initial\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '.env.staged'), 'STAGED_RENAME_SECRET=must_stay_hidden\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, 'binary.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
     fs.writeFileSync(path.join(outsideDir, 'outside.txt'), 'DO_NOT_READ', 'utf8');
 
-    // Symlink creation may require elevated privileges on Windows; gracefully guard EPERM/EACCES
+    // Directory junction works even without elevated privileges on Windows
+    try {
+      fs.symlinkSync(
+        outsideDir,
+        path.join(workspaceDir, 'escape-dir'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+    } catch {
+      // ignore if filesystem disallows junctions
+    }
+
+    // File symlink creation may require elevated privileges on Windows; gracefully guard EPERM/EACCES
     try {
       fs.symlinkSync(path.join(outsideDir, 'outside.txt'), path.join(workspaceDir, 'escape-read.txt'));
       fs.symlinkSync(path.join(outsideDir, 'pwned.txt'), path.join(workspaceDir, 'dangling-write.txt'));
@@ -277,14 +291,23 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       }
     }
 
-    // Initialize a real git repo — intentionally track .env too so we verify git_diff/git_status redaction
+    // Initialize a real git repo — intentionally track .env, Unicode-path .env.local, and a renamed sensitive file
     execFileSync('git', ['init', '-q'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.email', 'test@geminipro.local'], { cwd: workspaceDir });
     execFileSync('git', ['config', 'user.name', 'GeminiPro Test'], { cwd: workspaceDir });
-    execFileSync('git', ['add', 'README.md', 'crlf.txt', '.env'], { cwd: workspaceDir });
+    execFileSync('git', ['add', 'README.md', 'crlf.txt', '.env', '中文 目录/.env.local', '.env.staged'], {
+      cwd: workspaceDir,
+    });
     execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: workspaceDir });
-    // Modify .env after commit so full-repo git_diff / git_status would normally expose it
+    // Modify .env and Unicode/space-path .env.local so default Git core.quotePath would quote/escape the path
     fs.writeFileSync(path.join(workspaceDir, '.env'), 'SECRET=topsecret_must_never_leak\n', 'utf8');
+    fs.writeFileSync(
+      path.join(workspaceDir, '中文 目录', '.env.local'),
+      'UNICODE_SECRET=quoted_unicode_secret_must_never_leak\n',
+      'utf8'
+    );
+    // Stage a rename of a sensitive file to a normal filename to verify rename source filtering
+    execFileSync('git', ['mv', '.env.staged', 'renamed-from-secret.txt'], { cwd: workspaceDir });
 
     cliPath = path.join(tmpRoot, 'geminipro.mjs');
     const script = generateLocalCliScript({
@@ -334,9 +357,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.2.0), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.2.1), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.2\.0/);
+    assert.match(versionOut, /geminipro v1\.2\.1/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -404,14 +427,19 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     const badJsonBody = (await badJson.json()) as { error: { code: number } };
     assert.equal(badJsonBody.error.code, -32700);
 
-    // initialize returns Mcp-Session-Id
-    const initRes = await mcpCall({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'e2e' } },
-    });
+    // initialize with trusted Origin returns Mcp-Session-Id AND exposes it via CORS headers
+    const initRes = await mcpCall(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'e2e' } },
+      },
+      { origin: 'https://gemini.google.com' }
+    );
     assert.equal(initRes.status, 200);
+    assert.equal(initRes.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+    assert.match(initRes.headers.get('access-control-expose-headers') || '', /Mcp-Session-Id/i);
     const sid = initRes.headers.get('mcp-session-id');
     assert.ok(sid && sid.length > 10);
 
@@ -469,9 +497,35 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
     assert.equal(delAgain.status, 404);
 
-    // Subsequent POST with terminated session -> 404
-    const staleSessionPost = await mcpCall({ jsonrpc: '2.0', id: 13, method: 'ping' }, { sessionId: sid });
+    // Subsequent POST with terminated session -> 404 WITH CORS headers
+    const staleSessionPost = await mcpCall(
+      { jsonrpc: '2.0', id: 13, method: 'ping' },
+      { sessionId: sid, origin: 'https://gemini.google.com' }
+    );
     assert.equal(staleSessionPost.status, 404);
+    assert.equal(staleSessionPost.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    // Mixed batch containing initialize + ping with terminated session -> 404
+    const staleMixedBatch = await mcpCall(
+      [
+        { jsonrpc: '2.0', id: 14, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+        { jsonrpc: '2.0', id: 15, method: 'ping' },
+      ],
+      { sessionId: sid, origin: 'https://gemini.google.com' }
+    );
+    assert.equal(staleMixedBatch.status, 404);
+    assert.equal(staleMixedBatch.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    // GET with terminated session -> 404 WITH CORS headers
+    const staleGet = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
+      headers: {
+        Authorization: `Bearer ${fixedToken}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
+    });
+    assert.equal(staleGet.status, 404);
+    assert.equal(staleGet.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
   });
 
   it('blocks path traversal, .env secrets, symlink escapes, binary files, and redacts .env from full git_diff/git_status', async () => {
@@ -491,7 +545,12 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(envRead.isError, true);
     assert.match(envRead.content[0].text, /sensitive file protection/i);
 
-    // 3. Symlink read & dangling write escapes (when OS permits symlink creation)
+    // 3. Directory junction / symlink read & dangling write escapes
+    if (fs.existsSync(path.join(workspaceDir, 'escape-dir'))) {
+      const dirEscape = await callTool('read_file', { path: 'escape-dir/outside.txt' });
+      assert.equal(dirEscape.isError, true);
+      assert.match(dirEscape.content[0].text, /escapes workspace root/i);
+    }
     if (symlinksSupported) {
       const symRead = await callTool('read_file', { path: 'escape-read.txt' });
       assert.equal(symRead.isError, true);
@@ -523,18 +582,27 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(patchRes.isError, false);
     assert.equal(fs.readFileSync(path.join(workspaceDir, 'crlf.txt'), 'utf8'), 'alpha=1\r\nbeta=200\r\n');
 
-    // 6. Full-repo git_diff (no path arg) MUST include crlf.txt AND redact tracked .env secrets
+    // 6. Full-repo git_diff (no path arg) MUST include crlf.txt AND redact BOTH .env and quoted Unicode/space .env.local
     const fullDiff = await callTool('git_diff', {});
     assert.equal(fullDiff.isError, false);
     assert.match(fullDiff.content[0].text, /\+beta=200/);
     assert.ok(!fullDiff.content[0].text.includes('topsecret_must_never_leak'));
-    assert.match(fullDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+    assert.ok(!fullDiff.content[0].text.includes('quoted_unicode_secret_must_never_leak'));
+    assert.match(fullDiff.content[0].text, /2 protected sensitive file diff\(s\) omitted/i);
 
-    // 7. git_status MUST hide protected .env entry while showing crlf.txt
+    // 7. Staged git_diff MUST redact staged rename from .env.staged -> renamed-from-secret.txt
+    const stagedDiff = await callTool('git_diff', { staged: true });
+    assert.equal(stagedDiff.isError, false);
+    assert.ok(!stagedDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
+    assert.match(stagedDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+
+    // 8. git_status MUST hide .env, Unicode/space .env.local, and .env.staged rename while showing crlf.txt
     const statusRes = await callTool('git_status', {});
     assert.equal(statusRes.isError, false);
     assert.match(statusRes.content[0].text, /crlf\.txt/);
     assert.ok(!statusRes.content[0].text.includes('.env'));
+    assert.ok(!statusRes.content[0].text.includes('renamed-from-secret.txt'));
+    assert.match(statusRes.content[0].text, /3 protected sensitive file\(s\) omitted/i);
   });
 
   it('executes allowlist CLI with --allowlist-cli, scrubs secrets from subprocess env, and enforces timeouts', async () => {
@@ -716,14 +784,39 @@ describe('E2E: Production Fail-Closed Auth & Console WebSocket Revocation', () =
       });
       assert.equal(disableRes.status, 403);
 
-      // Connect console WebSocket with valid session
-      const ws = await openWs(`ws://127.0.0.1:${port}/ws/console?session=${encodeURIComponent(sessionToken)}`);
+      // Rotating passcode at runtime via /api/auth/setup MUST NOT clear production lock enforcement
+      const wsBeforeRotate = await openWs(`ws://127.0.0.1:${port}/ws/console?session=${encodeURIComponent(sessionToken)}`);
+      const wsRotateClose = waitForWsClose(wsBeforeRotate);
+      const rotatePassRes = await fetch(`${base}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
+        body: JSON.stringify({ passcode: 'prod-rotated-888' }),
+      });
+      assert.equal(rotatePassRes.status, 200);
+      const { sessionToken: rotatedSession } = (await rotatePassRes.json()) as { sessionToken: string };
+      assert.equal(await wsRotateClose, 4001);
+
+      const statusAfterRotate = (await (
+        await fetch(`${base}/api/auth/status`, { headers: { Authorization: `Bearer ${rotatedSession}` } })
+      ).json()) as { mode: string; authenticated: boolean; envLocked: boolean };
+      assert.equal(statusAfterRotate.mode, 'locked');
+      assert.equal(statusAfterRotate.authenticated, true);
+      assert.equal(statusAfterRotate.envLocked, true);
+
+      // disable-lock MUST STILL return 403 after runtime passcode rotation in production
+      const disableAfterRotate = await fetch(`${base}/api/auth/disable-lock`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rotatedSession}` },
+      });
+      assert.equal(disableAfterRotate.status, 403);
+
+      // Connect console WebSocket with rotated session and verify logout closes it with 4001
+      const ws = await openWs(`ws://127.0.0.1:${port}/ws/console?session=${encodeURIComponent(rotatedSession)}`);
       const closePromise = waitForWsClose(ws);
 
-      // Logout must immediately close the active console WebSocket with 4001
       const logoutRes = await fetch(`${base}/api/auth/logout`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${sessionToken}` },
+        headers: { Authorization: `Bearer ${rotatedSession}` },
       });
       assert.equal(logoutRes.status, 200);
 
@@ -732,7 +825,7 @@ describe('E2E: Production Fail-Closed Auth & Console WebSocket Revocation', () =
 
       // Session is now invalid
       const afterLogout = await fetch(`${base}/api/state`, {
-        headers: { Authorization: `Bearer ${sessionToken}` },
+        headers: { Authorization: `Bearer ${rotatedSession}` },
       });
       assert.equal(afterLogout.status, 401);
     } finally {
@@ -772,7 +865,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.2.0, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.2.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -781,7 +874,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.2.0');
+    assert.equal(health.version, '1.2.1');
 
     // Malformed JSON to /mcp returns JSON-RPC -32700 instead of HTML
     const badRes = await fetch(`${base}/mcp`, {
@@ -851,20 +944,32 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
       body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
     });
     assert.equal(initRes.status, 200);
+    assert.equal(initRes.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+    assert.match(initRes.headers.get('access-control-expose-headers') || '', /Mcp-Session-Id/i);
     const sid = initRes.headers.get('mcp-session-id')!;
     assert.ok(sid && sid.length > 10);
 
     const delOk = await fetch(`${base}/mcp`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${state0.token}`, 'Mcp-Session-Id': sid },
+      headers: {
+        Authorization: `Bearer ${state0.token}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
     });
     assert.equal(delOk.status, 200);
+    assert.equal(delOk.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
 
     const delAgain = await fetch(`${base}/mcp`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${state0.token}`, 'Mcp-Session-Id': sid },
+      headers: {
+        Authorization: `Bearer ${state0.token}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
     });
     assert.equal(delAgain.status, 404);
+    assert.equal(delAgain.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
 
     const postAfterDel = await fetch(`${base}/mcp`, {
       method: 'POST',
@@ -872,10 +977,49 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
         'Content-Type': 'application/json',
         Authorization: `Bearer ${state0.token}`,
         'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
     });
     assert.equal(postAfterDel.status, 404);
+    assert.equal(postAfterDel.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    // Mixed batch containing initialize + ping with terminated session -> 404 WITH CORS headers
+    const mixedBatchAfterDel = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${state0.token}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+        { jsonrpc: '2.0', id: 7, method: 'ping' },
+      ]),
+    });
+    assert.equal(mixedBatchAfterDel.status, 404);
+    assert.equal(mixedBatchAfterDel.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    // GET with terminated session -> 404 WITH CORS headers (while GET without session -> 405 WITH CORS)
+    const getAfterDel = await fetch(`${base}/mcp`, {
+      headers: {
+        Authorization: `Bearer ${state0.token}`,
+        'Mcp-Session-Id': sid,
+        Origin: 'https://gemini.google.com',
+      },
+    });
+    assert.equal(getAfterDel.status, 404);
+    assert.equal(getAfterDel.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
+
+    const getNoSid = await fetch(`${base}/mcp`, {
+      headers: {
+        Authorization: `Bearer ${state0.token}`,
+        Origin: 'https://gemini.google.com',
+      },
+    });
+    assert.equal(getNoSid.status, 405);
+    assert.equal(getNoSid.headers.get('access-control-allow-origin'), 'https://gemini.google.com');
 
     // Open console WS is closed with 4001 when enabling passcode lock
     const openConsoleWs = await openWs(`ws://127.0.0.1:${serverPort}/ws/console`);
@@ -899,6 +1043,84 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
       headers: { Authorization: `Bearer ${sessionToken}` },
     });
     assert.equal(disableRes.status, 200);
+  });
+
+  it('keeps downloaded CLI pinned to built-in safe defaults even if cloud policy is unrestricted with empty deniedPaths', async () => {
+    const base = `http://127.0.0.1:${serverPort}`;
+    const testPort = await getFreePort();
+    const testToken = 'd'.repeat(64);
+    let dlCliProc: ChildProcess | null = null;
+
+    try {
+      // Cloud policy is loosened to unrestricted shell + empty deniedPaths BEFORE downloading CLI
+      const patchRes = await fetch(`${base}/api/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ readOnly: false, shellMode: 'unrestricted', deniedPaths: [] }),
+      });
+      assert.equal(patchRes.status, 200);
+
+      const script = await (await fetch(`${base}/api/download/cli?preview=1`)).text();
+      const dlPath = path.join(tmpDir, 'downloaded-safe-baseline.mjs');
+      fs.writeFileSync(dlPath, script, 'utf8');
+
+      // Launch downloaded CLI with NO local flags enabling shell
+      dlCliProc = spawn(
+        process.execPath,
+        [dlPath, '--dir', tmpDir, '--port', String(testPort), '--token', testToken, '--no-tunnel'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      await waitForHttpOk(`http://127.0.0.1:${testPort}/health`);
+
+      // Must STILL hide & block run_command
+      const listRes = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+      assert.ok(!listBody.result.tools.some((t) => t.name === 'run_command'));
+
+      const cmdRes = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'run_command', arguments: { command: 'node -v' } },
+        }),
+      });
+      const cmdBody = (await cmdRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      assert.equal(cmdBody.result.isError, true);
+      assert.match(cmdBody.result.content[0].text, /disabled/i);
+
+      // Must STILL protect built-in .env denied path
+      const envRes = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'read_file', arguments: { path: '.env' } },
+        }),
+      });
+      const envBody = (await envRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      assert.equal(envBody.result.isError, true);
+      assert.match(envBody.result.content[0].text, /sensitive file protection/i);
+    } finally {
+      await stopChild(dlCliProc);
+      await fetch(`${base}/api/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          readOnly: false,
+          shellMode: 'disabled',
+          deniedPaths: DEFAULT_SECURITY_POLICY.deniedPaths,
+        }),
+      });
+    }
   });
 
   it('enforces local CLI permission ceiling against cloud loosening and stops reconnect on manual disconnect (4002)', async () => {

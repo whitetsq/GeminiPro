@@ -1,5 +1,5 @@
 import type { SecurityPolicy } from '../shared/types.ts';
-import { MCP_TOOL_SPECS } from './mcpTools.ts';
+import { DEFAULT_SECURITY_POLICY, MCP_TOOL_SPECS } from './mcpTools.ts';
 
 export interface CliGeneratorOptions {
   defaultRelayUrl: string;
@@ -19,7 +19,8 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
     2
   );
 
-  const serializedPolicy = JSON.stringify(options.policy, null, 2);
+  // Immutable built-in safe baseline (never weakened or shadowed by cloud download state)
+  const serializedBuiltinPolicy = JSON.stringify(DEFAULT_SECURITY_POLICY, null, 2);
 
   return `#!/usr/bin/env node
 /**
@@ -57,7 +58,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.2.0';
+const CLI_VERSION = '1.2.1';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
 const SAFE_ENV_KEYS = [
@@ -104,7 +105,8 @@ const IGNORED_DIRS = new Set([
 
 const TOOL_SPECS = ${serializedTools};
 
-const DEFAULT_POLICY = ${serializedPolicy};
+// Immutable product security baseline. Cloud downloads cannot weaken or override these defaults.
+const BUILTIN_SAFE_POLICY = ${serializedBuiltinPolicy};
 
 // -------------------- CLI Argument Parsing --------------------
 function parseArgs(argv) {
@@ -114,9 +116,9 @@ function parseArgs(argv) {
     token: '',
     relay: '',
     noTunnel: false,
-    readOnly: Boolean(DEFAULT_POLICY.readOnly),
-    shellMode: DEFAULT_POLICY.shellMode || 'disabled',
-    allowUrlToken: Boolean(DEFAULT_POLICY.allowUrlToken),
+    readOnly: Boolean(BUILTIN_SAFE_POLICY.readOnly),
+    shellMode: BUILTIN_SAFE_POLICY.shellMode || 'disabled',
+    allowUrlToken: Boolean(BUILTIN_SAFE_POLICY.allowUrlToken),
     extraAllowedCommands: [],
     help: false,
     version: false,
@@ -189,23 +191,23 @@ if (!Number.isInteger(cli.port) || cli.port < 1 || cli.port > 65535) {
 }
 
 const initialAllowedCommands = Array.from(
-  new Set([...(DEFAULT_POLICY.allowedCommands || []), ...cli.extraAllowedCommands])
+  new Set([...(BUILTIN_SAFE_POLICY.allowedCommands || []), ...cli.extraAllowedCommands])
 );
 
-// Hard local permission ceiling derived from CLI startup flags.
-// Remote console policy updates may ONLY tighten permissions, never loosen beyond this ceiling.
+// Hard local permission ceiling derived strictly from built-in safe defaults + explicit local CLI flags.
+// Downloaded or remote cloud policies may ONLY tighten permissions, never loosen beyond this ceiling.
 const LOCAL_CEILING = {
   readOnly: Boolean(cli.readOnly),
   maxShellMode: cli.shellMode,
   allowUrlToken: Boolean(cli.allowUrlToken),
-  baseDeniedPaths: [...(DEFAULT_POLICY.deniedPaths || [])],
+  baseDeniedPaths: [...(BUILTIN_SAFE_POLICY.deniedPaths || [])],
   allowedCommands: initialAllowedCommands,
-  maxCommandTimeoutMs: DEFAULT_POLICY.maxCommandTimeoutMs || 60000,
-  maxOutputBytes: DEFAULT_POLICY.maxOutputBytes || 65536,
+  maxCommandTimeoutMs: BUILTIN_SAFE_POLICY.maxCommandTimeoutMs || 60000,
+  maxOutputBytes: BUILTIN_SAFE_POLICY.maxOutputBytes || 65536,
 };
 
 let policy = {
-  ...DEFAULT_POLICY,
+  ...BUILTIN_SAFE_POLICY,
   readOnly: LOCAL_CEILING.readOnly,
   shellMode: LOCAL_CEILING.maxShellMode,
   allowUrlToken: LOCAL_CEILING.allowUrlToken,
@@ -253,7 +255,9 @@ function mergeTightenedPolicy(remotePolicy) {
   return {
     readOnly: LOCAL_CEILING.readOnly || Boolean(remotePolicy.readOnly),
     shellMode: effectiveShell,
-    allowUrlToken: LOCAL_CEILING.allowUrlToken && Boolean(remotePolicy.allowUrlToken),
+    allowUrlToken:
+      LOCAL_CEILING.allowUrlToken &&
+      (typeof remotePolicy.allowUrlToken === 'boolean' ? remotePolicy.allowUrlToken : true),
     allowedCommands: effectiveAllowed,
     deniedPaths: mergedDenied,
     maxCommandTimeoutMs: Math.min(LOCAL_CEILING.maxCommandTimeoutMs, remoteTimeout),
@@ -807,19 +811,37 @@ async function executeTool(toolName, args = {}) {
         return { text: 'Current workspace is not a Git repository (no .git directory found).' };
       }
       try {
-        const out = execFileSync('git', ['status', '--short', '--branch'], {
+        // Use machine-readable NUL-delimited porcelain output to avoid core.quotePath quoting/octal escapes
+        const raw = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-z', '--branch'], {
           cwd: ROOT_REAL,
           encoding: 'utf8',
+          maxBuffer: 2 * 1024 * 1024,
         });
-        const filteredLines = out
-          .split(/\\r?\\n/)
-          .filter((line) => {
-            if (!line || line.startsWith('## ')) return Boolean(line);
-            const filePart = line.slice(3).trim();
-            const candidates = filePart.split(' -> ').map((s) => s.replace(/^"|"$/g, ''));
-            return !candidates.some((p) => matchesDeniedPattern(p, policy.deniedPaths));
-          });
-        return { text: filteredLines.join('\\n').trim() || '(clean working tree)' };
+        const tokens = raw.split('\\u0000');
+        const outLines = [];
+        let redactedCount = 0;
+        for (let i = 0; i < tokens.length; i++) {
+          const entry = tokens[i];
+          if (!entry) continue;
+          if (entry.startsWith('## ')) {
+            outLines.push(entry);
+            continue;
+          }
+          const xy = entry.slice(0, 2);
+          const firstPath = entry.slice(3);
+          const isRenameOrCopy = xy.includes('R') || xy.includes('C');
+          const secondPath = isRenameOrCopy && i + 1 < tokens.length ? tokens[++i] : null;
+          const candidates = secondPath ? [firstPath, secondPath] : [firstPath];
+          if (candidates.some((p) => matchesDeniedPattern(p, policy.deniedPaths))) {
+            redactedCount += 1;
+            continue;
+          }
+          outLines.push(secondPath ? \`\${xy} \${secondPath} -> \${firstPath}\` : \`\${xy} \${firstPath}\`);
+        }
+        if (redactedCount > 0) {
+          outLines.push(\`# [\${redactedCount} protected sensitive file(s) omitted by GeminiPro policy]\`);
+        }
+        return { text: outLines.join('\\n').trim() || '(clean working tree)' };
       } catch (err) {
         return { text: \`Git status unavailable: \${err.message}\` };
       }
@@ -829,42 +851,86 @@ async function executeTool(toolName, args = {}) {
       if (getGitBranch() === 'not-a-git-repo') {
         return { text: 'Current workspace is not a Git repository (no .git directory found).' };
       }
-      const gitArgs = ['diff'];
-      if (args.staged) gitArgs.push('--cached');
-      if (typeof args.path === 'string' && args.path.trim()) {
-        const { relPath } = resolveSafePath(args.path);
-        gitArgs.push('--', relPath);
-      }
+      const baseGitArgs = ['-c', 'core.quotePath=false', 'diff'];
+      if (args.staged) baseGitArgs.push('--cached');
       try {
-        const out = execFileSync('git', gitArgs, {
+        if (typeof args.path === 'string' && args.path.trim()) {
+          const { relPath } = resolveSafePath(args.path);
+          const out = execFileSync('git', [...baseGitArgs, '--', relPath], {
+            cwd: ROOT_REAL,
+            encoding: 'utf8',
+            maxBuffer: 2 * 1024 * 1024,
+          });
+          return { text: out.trim().slice(0, policy.maxOutputBytes || 65536) || '(no git diff)' };
+        }
+
+        // Fail-closed: enumerate changed paths with NUL-delimited --name-status -z first,
+        // drop any protected paths (including rename/copy source & target), then diff only safe files.
+        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z'], {
           cwd: ROOT_REAL,
           encoding: 'utf8',
           maxBuffer: 2 * 1024 * 1024,
         });
-        // Always filter out diff hunks touching protected deniedPaths even on full-repo diff
-        const sections = out.split(/(?=^diff --git )/m).filter(Boolean);
+        const tokens = metaRaw.split('\\u0000');
+        const safeFilesSet = new Set();
         let redactedCount = 0;
-        const safeSections = [];
-        for (const sec of sections) {
-          const header = sec.match(/^diff --git a\\/(.+?) b\\/(.+?)(?:\\r?\\n|$)/);
-          if (header) {
-            const pathA = header[1].replace(/^"|"$/g, '');
-            const pathB = header[2].replace(/^"|"$/g, '');
+
+        for (let i = 0; i < tokens.length; i++) {
+          const statusToken = tokens[i];
+          if (!statusToken) continue;
+          const code = statusToken[0];
+          if (code === 'R' || code === 'C') {
+            const oldPath = tokens[++i] || '';
+            const newPath = tokens[++i] || '';
             if (
-              matchesDeniedPattern(pathA, policy.deniedPaths) ||
-              matchesDeniedPattern(pathB, policy.deniedPaths)
+              !oldPath ||
+              !newPath ||
+              matchesDeniedPattern(oldPath, policy.deniedPaths) ||
+              matchesDeniedPattern(newPath, policy.deniedPaths)
             ) {
               redactedCount += 1;
               continue;
             }
+            safeFilesSet.add(oldPath);
+            safeFilesSet.add(newPath);
+          } else {
+            const filePath = tokens[++i] || '';
+            if (!filePath || matchesDeniedPattern(filePath, policy.deniedPaths)) {
+              redactedCount += 1;
+              continue;
+            }
+            safeFilesSet.add(filePath);
           }
-          safeSections.push(sec);
         }
-        if (redactedCount > 0) {
-          safeSections.push(\`# [\${redactedCount} protected sensitive file diff(s) omitted by GeminiPro policy]\`);
+
+        const safeFiles = Array.from(safeFilesSet);
+        const diffChunks = [];
+        const maxOut = policy.maxOutputBytes || 65536;
+        // Batch path arguments to stay well within Windows/POSIX argv length limits
+        const BATCH_SIZE = 80;
+        for (let offset = 0; offset < safeFiles.length; offset += BATCH_SIZE) {
+          const batch = safeFiles.slice(offset, offset + BATCH_SIZE);
+          const chunk = execFileSync('git', [...baseGitArgs, '--no-renames', '--', ...batch], {
+            cwd: ROOT_REAL,
+            encoding: 'utf8',
+            maxBuffer: 2 * 1024 * 1024,
+          });
+          if (chunk) diffChunks.push(chunk);
+          if (diffChunks.join('').length >= maxOut) break;
         }
-        const cleaned = safeSections.join('').trim();
-        return { text: cleaned.slice(0, policy.maxOutputBytes || 65536) || '(no git diff)' };
+
+        const redactionNote =
+          redactedCount > 0
+            ? \`# [\${redactedCount} protected sensitive file diff(s) omitted by GeminiPro policy]\`
+            : '';
+        let combined = diffChunks.join('').trim();
+        if (redactionNote) {
+          const budget = Math.max(0, maxOut - redactionNote.length - 2);
+          combined = combined ? \`\${combined.slice(0, budget)}\\n\${redactionNote}\` : redactionNote;
+        } else {
+          combined = combined.slice(0, maxOut);
+        }
+        return { text: combined || '(no git diff)' };
       } catch (err) {
         return { text: \`Git diff unavailable: \${err.message}\` };
       }
@@ -1113,7 +1179,11 @@ function startLocalDirectMode() {
     }
 
     const corsOriginHeaders = req.headers.origin
-      ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' }
+      ? {
+          'Access-Control-Allow-Origin': req.headers.origin,
+          Vary: 'Origin',
+          'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+        }
       : {};
 
     if (req.method === 'OPTIONS') {
@@ -1121,7 +1191,6 @@ function startLocalDirectMode() {
         ...corsOriginHeaders,
         'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept',
-        'Access-Control-Expose-Headers': 'Mcp-Session-Id',
       });
       res.end();
       return;
@@ -1152,6 +1221,12 @@ function startLocalDirectMode() {
     }
 
     if (req.method !== 'POST') {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (sid && !activeSessions.has(sid)) {
+        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
+        return;
+      }
       res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end(JSON.stringify({ error: 'Method Not Allowed. Use POST for MCP Streamable HTTP.' }));
       return;
@@ -1181,15 +1256,17 @@ function startLocalDirectMode() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26 session validation
+    // Streamable HTTP 2025-03-26 session validation (strictly enforced on non-pure-initialize requests & mixed batches)
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : '';
-    const isInitRequest = Array.isArray(parsedBody)
-      ? parsedBody.some((item) => item && typeof item === 'object' && item.method === 'initialize')
-      : parsedBody && typeof parsedBody === 'object' && parsedBody.method === 'initialize';
+    const isPureInitRequest =
+      !Array.isArray(parsedBody) &&
+      parsedBody &&
+      typeof parsedBody === 'object' &&
+      parsedBody.method === 'initialize';
 
-    if (sessionHeader && !isInitRequest && !activeSessions.has(sessionHeader)) {
+    if (sessionHeader && !isPureInitRequest && !activeSessions.has(sessionHeader)) {
       res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(
         JSON.stringify({
