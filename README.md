@@ -1,6 +1,6 @@
 # GeminiPro
 
-轻量级本地代码库与 CLI 的 **MCP Streamable HTTP (2025-03-26)** 桥接控制台，让网页版 Gemini 直接安全地读写本地代码、应用精准补丁、查看 Git Diff 并执行受控终端命令。
+轻量级本地代码库与 CLI 的 **MCP Streamable HTTP (2025-03-26)** 桥接控制台，让网页版 Gemini 直接安全地读写本地代码、应用精准补丁、查看 Git Diff 并按需执行本地命令。
 
 ## 核心特性
 
@@ -9,8 +9,8 @@
   - **云端 WebSocket 中继**：将控制台部署至 Cloud Run / Railway / 任意 VPS 后，本机 CLI 通过出站 WebSocket 接入，无需本地安装隧道工具。
 - **单文件零依赖本地 CLI**：仅依赖 Node.js 20+ 原生标准库，无需 `npm install`，源码可在控制台一键预览审计。
 - **10 个开箱即用的 MCP 工具**：覆盖目录概览、文件读取、代码搜索、文件写入、精准补丁（CRLF 兼容）、Git 状态与 Diff、受控终端命令与任务计划持久化。
-- **实时控制台与自检工具**：实时监控调用流、查看红绿 Unified Diff、一键执行 MCP 协议全链路自检（含内置演练沙箱）。
-- **多层纵深安全边界**：256-bit 加密随机令牌、支持仅 Header 鉴权（`--bearer-only`）、严格目录隔离与悬空符号链接拦截、敏感文件默认屏蔽、三档终端执行模式与一键令牌轮换。
+- **实时控制台与自检工具**：实时监控调用流、查看红绿 Unified Diff、一键执行 MCP 协议全链路自检（内置演练沙箱仅限控制台自检，绝不静默接管外部 `/mcp` 请求）。
+- **纵深安全边界**：生产模式强制校验管理员口令、本地启动参数作为不可突破权限上限、默认关闭远程终端、全仓 `git_diff` / `git_status` 敏感文件过滤、MCP 会话生命周期校验（注销后返回 `404`）与 `Origin` 防护。
 
 ## 架构概览
 
@@ -31,7 +31,7 @@
 - Node.js `>= 20.0.0`（使用云端 WebSocket 中继模式建议 Node.js `>= 22`，具备原生全局 `WebSocket`）
 - 可选：`cloudflared`（仅「本地直连」自动拉起公网临时隧道时需要）
 
-### 1. 启动控制台
+### 1. 启动控制台（本地开发）
 
 ```bash
 npm install
@@ -42,31 +42,36 @@ npm run dev
 
 ### 2. 本地直连（推荐，零部署）
 
-在你的目标代码仓库根目录执行：
+在目标代码仓库根目录执行：
 
 ```bash
-# 标准开发模式（默认：文件可读写 + 命令白名单 + 仅 Header 鉴权）
+# 安全默认模式（文件可读写 + 精准补丁 + Git Diff，默认关闭远程终端，仅 Header 鉴权）
 node geminipro.mjs --dir . --bearer-only
 
-# 只读审阅模式（禁止一切写入与终端命令）
+# 显式开启白名单终端命令（仅可信仓库建议开启）
+node geminipro.mjs --dir . --allowlist-cli --bearer-only
+
+# 只读审阅模式（禁止一切写入与终端命令，云端无法放宽）
 node geminipro.mjs --dir . --read-only --no-bash --bearer-only
 
-# 自由本地 CLI 模式（在工作区目录内允许完整终端命令）
+# 自由本地 CLI 模式（在工作区目录内允许完整本地命令，建议配合容器隔离）
 node geminipro.mjs --dir . --allow-all-cli --bearer-only
 ```
 
-终端启动后会打印临时公网地址与一次性 256-bit Bearer 令牌。在网页版 Gemini 打开「连接到 MCP 服务器」，填入地址与请求头即可开始协作；按 `Ctrl+C` 停止脚本后，隧道与令牌立即失效。
+终端启动后会打印临时公网地址与一次性 256-bit Bearer 令牌。在网页版 Gemini 打开「连接到 MCP 服务器」，填入地址与请求头即可协作；按 `Ctrl+C` 停止脚本后，隧道与令牌立即失效。
 
-### 3. 云端 WebSocket 中继模式
+### 3. 云端 WebSocket 中继模式（公网生产部署）
 
-将本项目部署至公网 HTTPS 服务（如 Cloud Run / VPS）：
+生产模式（`npm start` / `NODE_ENV=production`）**强制要求设置有效 `GEMINIPRO_ADMIN_PASSCODE`（至少 6 位）**，未配置时将直接拒绝启动，避免管理接口裸奔：
 
 ```bash
 npm run build
 GEMINIPRO_ADMIN_PASSCODE="your-strong-passcode" npm start
 ```
 
-然后在本地项目目录运行控制台生成的命令：
+> 若仅在内网或私有 VPN 中部署且明确不需要控制台口令，可显式附加 `--allow-unauthenticated` 参数启动。
+
+部署完成后，登录控制台并在本地项目目录运行生成的连接命令：
 
 ```bash
 node geminipro.mjs --relay "wss://your-domain.com/ws/agent" --token "<TOKEN>" --dir .
@@ -82,9 +87,9 @@ node geminipro.mjs --relay "wss://your-domain.com/ws/agent" --token "<TOKEN>" --
 | `search_code` | 只读 | 支持纯文本与正则的全仓库代码搜索 |
 | `write_file` | 写入 | 新建或覆写文件并返回 Unified Diff |
 | `apply_patch` | 写入 | 精准文本块替换（支持 Windows CRLF 保留，歧义或未命中时安全失败） |
-| `git_status` | 只读 | 查看当前 Git 分支与工作区变更状态 |
-| `git_diff` | 只读 | 查看未暂存或已暂存（`staged: true`）的 Git Diff |
-| `run_command` | CLI | 在工作区根目录执行本地命令（支持关闭 / 白名单 / 自由 CLI 三档策略与超时控制） |
+| `git_status` | 只读 | 查看当前 Git 分支与工作区变更状态（自动过滤受保护敏感文件） |
+| `git_diff` | 只读 | 查看未暂存或已暂存（`staged: true`）的 Git Diff（全仓差异同样强制过滤敏感文件） |
+| `run_command` | CLI | 在工作区根目录执行本地命令（默认关闭；显式开启时剥离无关敏感环境变量并支持超时控制） |
 | `manage_plan` | 读写 | 读写 `.geminipro/plan.md`，用于跨长对话保留任务进度与交接清单 |
 
 ## CLI 参数说明
@@ -97,20 +102,23 @@ node geminipro.mjs [options]
   --token <token>      自定义访问令牌（默认：每次启动随机生成 256-bit 令牌）
   --relay <wss-url>    启用云端 WebSocket 中继模式
   --no-tunnel          本地直连模式下不自动启动 cloudflared
-  --read-only          只读模式（拦截 write_file / apply_patch / 计划写入）
-  --no-bash            禁用 run_command
-  --allow-all-cli      放开工作区内的完整本地 CLI 命令执行
+  --read-only          只读模式（本机硬上限，云端策略不可覆盖放宽）
+  --no-bash            禁用 run_command（默认，本机硬上限）
+  --allowlist-cli      显式启用白名单本地 CLI（本机上限为白名单）
+  --allow-cmd <name>   向本机白名单追加单个可执行程序名（可重复）
+  --allow-all-cli      放开工作区内的完整本地 CLI 命令执行（仅可信仓库或容器环境使用）
   --bearer-only        仅接受 Authorization: Bearer <token>，拒绝 URL 路径令牌
   -v, --version        显示版本号
   -h, --help           显示帮助信息
 ```
 
-## 安全机制
+## 安全模型与已知边界
 
-- **令牌与鉴权**：默认每次启动生成 256-bit 随机令牌并采用恒定时间比对（`timingSafeEqual`）；推荐使用 `Authorization: Bearer` 请求头（`--bearer-only`）避免令牌落入 URL 与代理日志。
-- **目录与符号链接隔离**：所有文件操作先做 `path.resolve` 边界检查，再通过 `lstatSync` + `realpathSync` 验证，阻断 `../` 路径穿越、符号链接逃逸与悬空符号链接写入。
-- **敏感文件默认屏蔽**：默认拦截 `.env`、`.env.*`、`*.pem`、`*.key`、`.git/config`、`id_rsa*`、`id_ed25519*`，可在控制台动态扩展。
-- **命令执行保护**：默认白名单模式直接 `spawn(..., { shell: false })` 并拦截未加引号的 Shell 拼接符（`&&`、`|`、`;`、重定向与 `$(...)`），同时支持一键关闭终端或开启控制台口令锁。
+- **生产鉴权默认 fail-closed**：生产模式缺少有效 `GEMINIPRO_ADMIN_PASSCODE` 拒绝启动；登出或重设口令会立即断开绑定旧会话的控制台 WebSocket。
+- **本地启动参数为不可突破上限**：云端控制台同步的 `policy:update` 只能单向收紧权限，无法解除本机 `--read-only`、`--no-bash`、`--bearer-only` 或移除默认敏感文件屏蔽规则。
+- **目录、符号链接与 Git 敏感信息防护**：所有路径先做 `path.resolve` 边界校验再经 `lstatSync` + `realpathSync` 验证，阻断 `../` 穿越、符号链接逃逸与悬空符号链接写入；全仓 `git_diff` 与 `git_status` 均统一剔除命中 `deniedPaths`（`.env*`、`*.pem`、`*.key`、`.git/config` 等）的条目。
+- **MCP 2025-03-26 协议防护**：强制校验 `Origin` 头（拒绝跨站恶意页面访问本地端口或中继接口），并严格追踪 `Mcp-Session-Id` 生命周期（收到 `DELETE` 注销后，复用旧会话返回 `404`）。
+- **关于 `run_command` 的隔离边界**：默认关闭远程终端。当你主动开启 `--allowlist-cli` 或 `--allow-all-cli` 时，虽然子进程仅透传最小化环境变量（剥离无关云凭据），但命令仍以当前操作系统用户权限运行，无法仅靠程序名白名单阻止 `node`/`python` 等解释器读写目录外文件；如需强操作系统级隔离，请在 Docker 容器或受限沙箱用户中运行 `geminipro.mjs`。
 
 ## 验证与测试
 
@@ -121,7 +129,7 @@ npm run lint
 # 生产构建
 npm run build
 
-# 运行完整自动化单元测试与端到端测试（本地直连 + 云端中继 + 安全沙箱）
+# 运行完整自动化单元测试与端到端测试（跨平台兼容 Linux / macOS / Windows）
 npm test
 ```
 

@@ -259,6 +259,7 @@ export class DemoSandboxWorkspace {
         const modified: string[] = [];
         const untracked: string[] = [];
         for (const [f, content] of this.files.entries()) {
+          if (matchesDeniedPattern(f, policy.deniedPaths)) continue;
           const base = this.baseline.get(f);
           if (base === undefined) untracked.push(f);
           else if (base !== content) modified.push(f);
@@ -273,8 +274,12 @@ export class DemoSandboxWorkspace {
 
       case 'git_diff': {
         const targetFilter = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : null;
+        if (targetFilter && matchesDeniedPattern(targetFilter, policy.deniedPaths)) {
+          throw new Error(`Access denied: "${targetFilter}" matches a protected sensitive file rule.`);
+        }
         const chunks: string[] = [];
         for (const [f, content] of this.files.entries()) {
+          if (matchesDeniedPattern(f, policy.deniedPaths)) continue;
           if (targetFilter && f !== targetFilter) continue;
           const base = this.baseline.get(f) ?? '';
           if (base !== content) {
@@ -287,6 +292,9 @@ export class DemoSandboxWorkspace {
       }
 
       case 'run_command': {
+        if (policy.shellMode === 'disabled') {
+          throw new Error('CLI execution is disabled by active security policy.');
+        }
         const rawCmd = String(args.command ?? '').trim();
         if (!rawCmd) {
           throw new Error('command must be a non-empty string.');

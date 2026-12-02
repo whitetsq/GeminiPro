@@ -224,8 +224,8 @@ export function InspectorView({
               {state.agent.connected
                 ? `已连接本机工作区（${state.agent.workspaceName || 'local'}）`
                 : state.demoSandboxEnabled
-                  ? '内置演练沙箱（未连接本机 CLI 时自动用于协议验证）'
-                  : '未连接本机 CLI（沙箱已关闭）'}
+                  ? '内置演练沙箱（仅限本自检台调试，外部 /mcp 不会静默回退到沙箱）'
+                  : '未连接本机 CLI（自检沙箱已关闭）'}
             </span>
           </p>
         </div>

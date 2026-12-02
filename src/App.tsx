@@ -166,9 +166,19 @@ export default function App() {
         });
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (ev) => {
         if (disposed) return;
         setWsConnected(false);
+        if (ev.code === 4001) {
+          setSessionToken(null);
+          setBridgeState(null);
+          fetchAuthStatus(null)
+            .then((status) => {
+              if (!disposed) setAuthStatus(status);
+            })
+            .catch(() => {});
+          return;
+        }
         reconnectTimer = window.setTimeout(connectWs, delay);
         delay = Math.min(12_000, Math.round(delay * 1.5));
       });
@@ -405,7 +415,7 @@ export default function App() {
               <Lock className="w-3.5 h-3.5" />
               <span>{authStatus.mode === 'locked' ? '立即锁定控制台' : '设置口令锁（可选）'}</span>
             </button>
-            {authStatus.mode === 'locked' && (
+            {authStatus.mode === 'locked' && !authStatus.envLocked && (
               <button
                 type="button"
                 onClick={handleDisableLock}

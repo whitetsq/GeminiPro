@@ -22,7 +22,7 @@ interface ConnectViewProps {
   onNavigate: (tab: 'connect' | 'monitor' | 'inspector' | 'policy') => void;
 }
 
-type CliProfile = 'standard' | 'free-cli' | 'readonly';
+type CliProfile = 'safe-default' | 'allowlist' | 'free-cli' | 'readonly';
 
 export function ConnectView({
   state,
@@ -33,7 +33,7 @@ export function ConnectView({
   onNavigate,
 }: ConnectViewProps) {
   const [mode, setMode] = useState<BridgeMode>('local-direct');
-  const [cliProfile, setCliProfile] = useState<CliProfile>('standard');
+  const [cliProfile, setCliProfile] = useState<CliProfile>('safe-default');
   const [authStyle, setAuthStyle] = useState<'header' | 'url'>('header');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
@@ -42,11 +42,13 @@ export function ConnectView({
   const [disconnecting, setDisconnecting] = useState(false);
 
   const profileFlags =
-    cliProfile === 'free-cli'
-      ? ' --allow-all-cli'
-      : cliProfile === 'readonly'
-        ? ' --read-only --no-bash'
-        : '';
+    cliProfile === 'allowlist'
+      ? ' --allowlist-cli'
+      : cliProfile === 'free-cli'
+        ? ' --allow-all-cli'
+        : cliProfile === 'readonly'
+          ? ' --read-only --no-bash'
+          : '';
 
   const bearerFlag = authStyle === 'header' ? ' --bearer-only' : '';
 
@@ -233,7 +235,8 @@ export function ConnectView({
               <div className="flex flex-wrap items-center gap-1.5 mt-3">
                 {(
                   [
-                    { id: 'standard', label: '标准白名单' },
+                    { id: 'safe-default', label: '文件与 Git（默认无终端）' },
+                    { id: 'allowlist', label: '开启白名单命令' },
                     { id: 'free-cli', label: '自由本地 CLI' },
                     { id: 'readonly', label: '仅只读审阅' },
                   ] as const
@@ -452,12 +455,12 @@ export function ConnectView({
                 本地直连模式每次启动都会重新生成 256-bit 随机令牌，且按 <code className="text-[#E6EDF3]">Ctrl+C</code> 关闭终端后临时隧道立刻销毁；云端模式也可在安全策略页一键重置令牌。
               </li>
               <li>
-                <span className="text-white font-medium">3. 严格目录隔离 + 敏感文件屏蔽：</span>
-                所有读写与符号链接解析严格锁定在启动目录内，默认拦截 <code className="text-[#E6EDF3]">.env*</code>、私钥（<code className="text-[#E6EDF3]">*.pem / *.key</code>）与 <code className="text-[#E6EDF3]">.git/config</code>。
+                <span className="text-white font-medium">3. 本地启动参数为权限上限：</span>
+                默认关闭远程终端（需加 <code className="text-[#E6EDF3]">--allowlist-cli</code> 显式开启），云端策略只能收紧、绝不可突破本地 <code className="text-[#E6EDF3]">--read-only</code> / <code className="text-[#E6EDF3]">--no-bash</code> 上限；全仓 <code className="text-[#E6EDF3]">git_diff</code> 与文件读写均拦截 <code className="text-[#E6EDF3]">.env*</code> 与私钥。
               </li>
               <li>
-                <span className="text-white font-medium">4. 绝不截屏或公开分享令牌网址：</span>
-                持有完整令牌的人在你终端运行期间拥有当前目录的工具权限，不信任的项目建议加 <code className="text-[#E6EDF3]">--read-only --no-bash</code>。
+                <span className="text-white font-medium">4. 终端执行边界提示：</span>
+                开启 <code className="text-[#E6EDF3]">run_command</code> 后子进程虽已剥离无关敏感环境变量，但仍以当前系统用户运行；不可信仓库建议只用只读模式或配合容器隔离。
               </li>
             </ul>
           </div>

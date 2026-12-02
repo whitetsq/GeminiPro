@@ -40,8 +40,10 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  *   --token <secret>       Use a fixed token (default: fresh random 256-bit token per run in direct mode)
  *   --relay <wss-url>      Connect outbound WebSocket to GeminiPro Cloud Relay
  *   --no-tunnel            Skip launching cloudflared in local direct mode
- *   --read-only            Disable file writes & patches
- *   --no-bash              Disable run_command completely
+ *   --read-only            Disable file writes & patches (hard local ceiling)
+ *   --no-bash              Disable run_command completely (default, hard local ceiling)
+ *   --allowlist-cli        Enable allowlist-only local CLI commands (ceiling: allowlist)
+ *   --allow-cmd <name>     Add an executable name to the local CLI allowlist (repeatable)
  *   --allow-all-cli        Allow running arbitrary local CLI commands inside workspace root
  *   --bearer-only          Require Authorization: Bearer <token> header (reject URL-path token)
  *   --version              Print CLI version
@@ -55,8 +57,36 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.1.0';
+const CLI_VERSION = '1.2.0';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
+const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
+const SAFE_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'SHELL',
+  'ComSpec',
+  'SystemRoot',
+  'WINDIR',
+  'NODE_ENV',
+  'CI',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  'VIRTUAL_ENV',
+  'GOPATH',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'NVM_DIR',
+];
 const IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -84,9 +114,10 @@ function parseArgs(argv) {
     token: '',
     relay: '',
     noTunnel: false,
-    readOnly: DEFAULT_POLICY.readOnly,
-    shellMode: DEFAULT_POLICY.shellMode,
-    allowUrlToken: DEFAULT_POLICY.allowUrlToken,
+    readOnly: Boolean(DEFAULT_POLICY.readOnly),
+    shellMode: DEFAULT_POLICY.shellMode || 'disabled',
+    allowUrlToken: Boolean(DEFAULT_POLICY.allowUrlToken),
+    extraAllowedCommands: [],
     help: false,
     version: false,
   };
@@ -102,7 +133,11 @@ function parseArgs(argv) {
     else if (arg === '--no-tunnel') opts.noTunnel = true;
     else if (arg === '--read-only') opts.readOnly = true;
     else if (arg === '--no-bash') opts.shellMode = 'disabled';
-    else if (arg === '--allow-all-cli') opts.shellMode = 'unrestricted';
+    else if (arg === '--allowlist-cli') opts.shellMode = 'allowlist';
+    else if (arg === '--allow-cmd') {
+      const cmd = String(argv[++i] || '').trim();
+      if (/^[a-zA-Z0-9._-]+$/.test(cmd)) opts.extraAllowedCommands.push(cmd);
+    } else if (arg === '--allow-all-cli') opts.shellMode = 'unrestricted';
     else if (arg === '--bearer-only') opts.allowUrlToken = false;
   }
   return opts;
@@ -128,9 +163,11 @@ Options:
   --token <token>      Custom secret token (default: fresh random 256-bit token)
   --relay <wss-url>    Connect to GeminiPro Cloud Relay WebSocket instead of local tunnel
   --no-tunnel          Do not auto-spawn cloudflared in local direct mode
-  --read-only          Allow read/search/git inspection only
-  --no-bash            Disable local CLI command execution
-  --allow-all-cli      Allow any local CLI command inside workspace root
+  --read-only          Allow read/search/git inspection only (unbreakable local ceiling)
+  --no-bash            Disable local CLI command execution (default, unbreakable ceiling)
+  --allowlist-cli      Enable allowlist-only local CLI commands (sets local ceiling to allowlist)
+  --allow-cmd <name>   Add an executable name to the local allowlist (repeatable)
+  --allow-all-cli      Allow any local CLI command inside workspace root (trusted repos only)
   --bearer-only        Accept only Authorization: Bearer <token> (disallow token in URL path)
   -v, --version        Show CLI version
   -h, --help           Show this help message
@@ -151,12 +188,88 @@ if (!Number.isInteger(cli.port) || cli.port < 1 || cli.port > 65535) {
   process.exit(1);
 }
 
+const initialAllowedCommands = Array.from(
+  new Set([...(DEFAULT_POLICY.allowedCommands || []), ...cli.extraAllowedCommands])
+);
+
+// Hard local permission ceiling derived from CLI startup flags.
+// Remote console policy updates may ONLY tighten permissions, never loosen beyond this ceiling.
+const LOCAL_CEILING = {
+  readOnly: Boolean(cli.readOnly),
+  maxShellMode: cli.shellMode,
+  allowUrlToken: Boolean(cli.allowUrlToken),
+  baseDeniedPaths: [...(DEFAULT_POLICY.deniedPaths || [])],
+  allowedCommands: initialAllowedCommands,
+  maxCommandTimeoutMs: DEFAULT_POLICY.maxCommandTimeoutMs || 60000,
+  maxOutputBytes: DEFAULT_POLICY.maxOutputBytes || 65536,
+};
+
 let policy = {
   ...DEFAULT_POLICY,
-  readOnly: cli.readOnly,
-  shellMode: cli.shellMode,
-  allowUrlToken: cli.allowUrlToken,
+  readOnly: LOCAL_CEILING.readOnly,
+  shellMode: LOCAL_CEILING.maxShellMode,
+  allowUrlToken: LOCAL_CEILING.allowUrlToken,
+  allowedCommands: [...LOCAL_CEILING.allowedCommands],
+  deniedPaths: [...LOCAL_CEILING.baseDeniedPaths],
 };
+
+function mergeTightenedPolicy(remotePolicy) {
+  if (!remotePolicy || typeof remotePolicy !== 'object') return policy;
+  const remoteShell =
+    remotePolicy.shellMode === 'disabled' ||
+    remotePolicy.shellMode === 'allowlist' ||
+    remotePolicy.shellMode === 'unrestricted'
+      ? remotePolicy.shellMode
+      : policy.shellMode;
+  const effectiveShell =
+    SHELL_RANK[remoteShell] <= SHELL_RANK[LOCAL_CEILING.maxShellMode]
+      ? remoteShell
+      : LOCAL_CEILING.maxShellMode;
+
+  const remoteDenied = Array.isArray(remotePolicy.deniedPaths)
+    ? remotePolicy.deniedPaths.map((p) => String(p).trim()).filter(Boolean)
+    : [];
+  const mergedDenied = Array.from(new Set([...LOCAL_CEILING.baseDeniedPaths, ...remoteDenied]));
+
+  const remoteAllowed = Array.isArray(remotePolicy.allowedCommands)
+    ? remotePolicy.allowedCommands.map((c) => String(c).trim()).filter((c) => /^[a-zA-Z0-9._-]+$/.test(c))
+    : LOCAL_CEILING.allowedCommands;
+  // In allowlist mode, remote can only narrow the locally approved command set
+  const ceilingCmdSet = new Set(LOCAL_CEILING.allowedCommands);
+  const effectiveAllowed =
+    LOCAL_CEILING.maxShellMode === 'unrestricted'
+      ? remoteAllowed
+      : remoteAllowed.filter((c) => ceilingCmdSet.has(c));
+
+  const remoteTimeout =
+    typeof remotePolicy.maxCommandTimeoutMs === 'number'
+      ? Math.max(5000, Math.round(remotePolicy.maxCommandTimeoutMs))
+      : LOCAL_CEILING.maxCommandTimeoutMs;
+  const remoteOutput =
+    typeof remotePolicy.maxOutputBytes === 'number'
+      ? Math.max(4096, Math.round(remotePolicy.maxOutputBytes))
+      : LOCAL_CEILING.maxOutputBytes;
+
+  return {
+    readOnly: LOCAL_CEILING.readOnly || Boolean(remotePolicy.readOnly),
+    shellMode: effectiveShell,
+    allowUrlToken: LOCAL_CEILING.allowUrlToken && Boolean(remotePolicy.allowUrlToken),
+    allowedCommands: effectiveAllowed,
+    deniedPaths: mergedDenied,
+    maxCommandTimeoutMs: Math.min(LOCAL_CEILING.maxCommandTimeoutMs, remoteTimeout),
+    maxOutputBytes: Math.min(LOCAL_CEILING.maxOutputBytes, remoteOutput),
+  };
+}
+
+function buildSafeSubprocessEnv() {
+  const safe = {};
+  for (const key of SAFE_ENV_KEYS) {
+    if (typeof process.env[key] === 'string') {
+      safe[key] = process.env[key];
+    }
+  }
+  return safe;
+}
 
 // -------------------- Security & Path Sandbox --------------------
 function timingSafeEqualStr(a, b) {
@@ -445,6 +558,7 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
           )
         );
       }
+      const safeEnv = buildSafeSubprocessEnv();
       if (process.platform === 'win32' && WIN_CMD_SHIMS.has(executable.toLowerCase())) {
         if (/[&|<>^%\\r\\n]/.test(trimmed)) {
           return reject(
@@ -454,13 +568,13 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
         child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', executable, ...parts.slice(1)], {
           cwd: ROOT_REAL,
           shell: false,
-          env: process.env,
+          env: safeEnv,
         });
       } else {
         child = spawn(executable, parts.slice(1), {
           cwd: ROOT_REAL,
           shell: false,
-          env: process.env,
+          env: safeEnv,
         });
       }
     } else {
@@ -470,7 +584,7 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
       child = spawn(shellBin, shellArgs, {
         cwd: ROOT_REAL,
         shell: false,
-        env: process.env,
+        env: buildSafeSubprocessEnv(),
       });
     }
 
@@ -697,7 +811,15 @@ async function executeTool(toolName, args = {}) {
           cwd: ROOT_REAL,
           encoding: 'utf8',
         });
-        return { text: out.trim() || '(clean working tree)' };
+        const filteredLines = out
+          .split(/\\r?\\n/)
+          .filter((line) => {
+            if (!line || line.startsWith('## ')) return Boolean(line);
+            const filePart = line.slice(3).trim();
+            const candidates = filePart.split(' -> ').map((s) => s.replace(/^"|"$/g, ''));
+            return !candidates.some((p) => matchesDeniedPattern(p, policy.deniedPaths));
+          });
+        return { text: filteredLines.join('\\n').trim() || '(clean working tree)' };
       } catch (err) {
         return { text: \`Git status unavailable: \${err.message}\` };
       }
@@ -717,9 +839,32 @@ async function executeTool(toolName, args = {}) {
         const out = execFileSync('git', gitArgs, {
           cwd: ROOT_REAL,
           encoding: 'utf8',
-          maxBuffer: 1024 * 1024,
+          maxBuffer: 2 * 1024 * 1024,
         });
-        return { text: out.trim().slice(0, policy.maxOutputBytes || 65536) || '(no git diff)' };
+        // Always filter out diff hunks touching protected deniedPaths even on full-repo diff
+        const sections = out.split(/(?=^diff --git )/m).filter(Boolean);
+        let redactedCount = 0;
+        const safeSections = [];
+        for (const sec of sections) {
+          const header = sec.match(/^diff --git a\\/(.+?) b\\/(.+?)(?:\\r?\\n|$)/);
+          if (header) {
+            const pathA = header[1].replace(/^"|"$/g, '');
+            const pathB = header[2].replace(/^"|"$/g, '');
+            if (
+              matchesDeniedPattern(pathA, policy.deniedPaths) ||
+              matchesDeniedPattern(pathB, policy.deniedPaths)
+            ) {
+              redactedCount += 1;
+              continue;
+            }
+          }
+          safeSections.push(sec);
+        }
+        if (redactedCount > 0) {
+          safeSections.push(\`# [\${redactedCount} protected sensitive file diff(s) omitted by GeminiPro policy]\`);
+        }
+        const cleaned = safeSections.join('').trim();
+        return { text: cleaned.slice(0, policy.maxOutputBytes || 65536) || '(no git diff)' };
       } catch (err) {
         return { text: \`Git diff unavailable: \${err.message}\` };
       }
@@ -816,7 +961,8 @@ function startRelayMode(relayUrl) {
             platform: \`\${os.platform()} \${os.arch()}\`,
             nodeVersion: process.version,
             cliVersion: CLI_VERSION,
-            localShellMode: policy.shellMode,
+            localShellMode: LOCAL_CEILING.maxShellMode,
+            localReadOnly: LOCAL_CEILING.readOnly,
           },
         })
       );
@@ -837,8 +983,10 @@ function startRelayMode(relayUrl) {
       }
 
       if (msg.type === 'policy:update' && msg.policy) {
-        policy = { ...policy, ...msg.policy };
-        console.log(\`[GeminiPro] Policy synced from console: readOnly=\${policy.readOnly}, shellMode=\${policy.shellMode}\`);
+        policy = mergeTightenedPolicy(msg.policy);
+        console.log(
+          \`[GeminiPro] Policy synced (bounded by local ceiling): readOnly=\${policy.readOnly}, shellMode=\${policy.shellMode}\`
+        );
         return;
       }
 
@@ -881,6 +1029,10 @@ function startRelayMode(relayUrl) {
         console.error('[GeminiPro] Access token was rotated on the console. Restart with the new token from GeminiPro.');
         process.exit(0);
       }
+      if (ev.code === 4002) {
+        console.log('[GeminiPro] Disconnected manually from GeminiPro Console. Exiting without reconnecting.');
+        process.exit(0);
+      }
       console.warn(\`[GeminiPro] Relay disconnected (code=\${ev.code}). Reconnecting in \${reconnectDelay}ms...\`);
       setTimeout(connect, reconnectDelay);
       reconnectDelay = Math.min(15000, Math.round(reconnectDelay * 1.5));
@@ -899,6 +1051,29 @@ function startRelayMode(relayUrl) {
 // -------------------- Mode 2: Local Direct Streamable HTTP Server --------------------
 function startLocalDirectMode() {
   const activeSessions = new Set();
+
+  function isAllowedOrigin(req) {
+    const originHeader = req.headers.origin;
+    if (!originHeader) return true;
+    let parsed;
+    try {
+      parsed = new URL(originHeader);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    if (reqHost && parsed.host.toLowerCase() === reqHost) return true;
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      h === 'gemini.google.com' ||
+      h === 'aistudio.google.com'
+    );
+  }
 
   function verifyRequestAuth(req, urlObj) {
     const authHeader = req.headers.authorization || '';
@@ -931,8 +1106,19 @@ function startLocalDirectMode() {
       return;
     }
 
+    if (!isAllowedOrigin(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: Origin not permitted' } }));
+      return;
+    }
+
+    const corsOriginHeaders = req.headers.origin
+      ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' }
+      : {};
+
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
+        ...corsOriginHeaders,
         'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept',
         'Access-Control-Expose-Headers': 'Mcp-Session-Id',
@@ -942,21 +1128,31 @@ function startLocalDirectMode() {
     }
 
     if (!verifyRequestAuth(req, urlObj)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.writeHead(401, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized MCP token' } }));
       return;
     }
 
     if (req.method === 'DELETE') {
-      const sid = req.headers['mcp-session-id'];
-      if (typeof sid === 'string') activeSessions.delete(sid);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (!sid) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Mcp-Session-Id header is required.' }));
+        return;
+      }
+      if (!activeSessions.has(sid)) {
+        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
+        return;
+      }
+      activeSessions.delete(sid);
+      res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(JSON.stringify({ ok: true }));
       return;
     }
 
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE, OPTIONS' });
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end(JSON.stringify({ error: 'Method Not Allowed. Use POST for MCP Streamable HTTP.' }));
       return;
     }
@@ -967,7 +1163,7 @@ function startLocalDirectMode() {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > 2 * 1024 * 1024) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.writeHead(413, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large (max 2MB)' } }));
         req.destroy();
         return;
@@ -980,8 +1176,28 @@ function startLocalDirectMode() {
     try {
       parsedBody = JSON.parse(rawBody);
     } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      return;
+    }
+
+    // Streamable HTTP 2025-03-26 session validation
+    const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
+      ? req.headers['mcp-session-id'].trim()
+      : '';
+    const isInitRequest = Array.isArray(parsedBody)
+      ? parsedBody.some((item) => item && typeof item === 'object' && item.method === 'initialize')
+      : parsedBody && typeof parsedBody === 'object' && parsedBody.method === 'initialize';
+
+    if (sessionHeader && !isInitRequest && !activeSessions.has(sessionHeader)) {
+      res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: 'Session not found or terminated. Call initialize to start a new session.' },
+        })
+      );
       return;
     }
 
@@ -1060,17 +1276,17 @@ function startLocalDirectMode() {
 
     if (Array.isArray(parsedBody)) {
       if (parsedBody.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Empty batch' } }));
         return;
       }
       if (parsedBody.length > 25) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch size exceeds limit (max 25)' } }));
         return;
       }
       const results = await Promise.all(parsedBody.map((item) => processSingleRpc(item)));
-      const mergedHeaders = Object.assign({}, ...results.map((r) => r.headers));
+      const mergedHeaders = Object.assign({}, corsOriginHeaders, ...results.map((r) => r.headers));
       const payloads = results.filter((r) => !r.isNotification).map((r) => r.payload);
       if (payloads.length === 0) {
         res.writeHead(202, mergedHeaders);
@@ -1082,12 +1298,13 @@ function startLocalDirectMode() {
     }
 
     const single = await processSingleRpc(parsedBody);
+    const outHeaders = { ...corsOriginHeaders, ...single.headers };
     if (single.isNotification) {
-      res.writeHead(202, single.headers);
+      res.writeHead(202, outHeaders);
       res.end();
       return;
     }
-    sendRpcResponse(req, res, single.payload, single.headers);
+    sendRpcResponse(req, res, single.payload, outHeaders);
   });
 
   function listenWithFallback(port, attemptsLeft = 10) {

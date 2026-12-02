@@ -97,7 +97,7 @@ export function PolicyView({
           <div>
             <h2 className="text-base font-semibold text-white">权限预设与实时策略</h2>
             <p className="text-xs text-[#94A3B8] mt-1">
-              所有开关会通过 WebSocket 即时同步到在线的本地 CLI，并动态过滤 <code className="text-[#CBD5E1]">tools/list</code> 暴露的工具集。
+              控制台开关会即时同步到在线的本地 CLI；但本机启动参数（如 <code className="text-[#CBD5E1]">--read-only</code>、<code className="text-[#CBD5E1]">--no-bash</code>）始终为硬上限，云端只能收紧不可突破。
             </p>
           </div>
           {saving && <span className="text-xs text-[#60A5FA]">正在同步策略...</span>}
@@ -121,31 +121,31 @@ export function PolicyView({
 
           <button
             type="button"
-            onClick={() => applyPatch({ readOnly: false, shellMode: 'allowlist' })}
+            onClick={() => applyPatch({ readOnly: false, shellMode: 'disabled' })}
             className={`text-left p-4 rounded-lg border transition-colors cursor-pointer ${
-              !policy.readOnly && policy.shellMode === 'allowlist'
+              !policy.readOnly && policy.shellMode === 'disabled'
                 ? 'border-[#3B82F6] bg-[#172033]'
                 : 'border-[#1F2937] bg-[#0B0F17] hover:border-[#2D3A4F]'
             }`}
           >
-            <div className="text-sm font-medium text-white">标准开发模式（推荐）</div>
+            <div className="text-sm font-medium text-white">安全开发模式（默认）</div>
             <p className="text-xs text-[#94A3B8] mt-1 leading-5">
-              允许精准补丁与文件读写，终端仅放行白名单可执行程序（无 Shell 注入拼接）。
+              允许精准代码补丁、文件读写与 Git Diff，默认关闭远程终端命令执行。
             </p>
           </button>
 
           <button
             type="button"
-            onClick={() => applyPatch({ readOnly: false, shellMode: 'unrestricted' })}
+            onClick={() => applyPatch({ readOnly: false, shellMode: 'allowlist' })}
             className={`text-left p-4 rounded-lg border transition-colors cursor-pointer ${
-              !policy.readOnly && policy.shellMode === 'unrestricted'
+              !policy.readOnly && policy.shellMode === 'allowlist'
                 ? 'border-[#D97706] bg-[#172033]'
                 : 'border-[#1F2937] bg-[#0B0F17] hover:border-[#2D3A4F]'
             }`}
           >
-            <div className="text-sm font-medium text-white">自由本地 CLI 模式</div>
+            <div className="text-sm font-medium text-white">开发 + 白名单命令</div>
             <p className="text-xs text-[#94A3B8] mt-1 leading-5">
-              在项目根目录内放开完整本地 CLI 执行（适合运行自定义脚本、Docker、管道命令）。
+              放行白名单可执行程序（需本地启动同时加 <code className="text-[#CBD5E1]">--allowlist-cli</code> 才生效）。
             </p>
           </button>
         </div>
@@ -209,8 +209,8 @@ export function PolicyView({
             <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#0B0F17] border border-[#1F2937]">
               {(
                 [
-                  { id: 'disabled', label: '关闭 (--no-bash)' },
-                  { id: 'allowlist', label: '白名单（默认）' },
+                  { id: 'disabled', label: '关闭（默认安全）' },
+                  { id: 'allowlist', label: '白名单程序' },
                   { id: 'unrestricted', label: '自由本地 CLI' },
                 ] as Array<{ id: ShellMode; label: string }>
               ).map((opt) => (
@@ -230,11 +230,13 @@ export function PolicyView({
                 </button>
               ))}
             </div>
-            {policy.shellMode === 'unrestricted' && (
+            {policy.shellMode !== 'disabled' && (
               <div className="flex items-start gap-2 text-xs text-[#FCD34D] bg-[#D97706]/10 border border-[#D97706]/30 rounded-lg px-3 py-2.5 leading-5">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  当前处于自由本地 CLI 模式：Gemini 可在你的工作目录内执行任意本地命令。建议仅在可信个人仓库开启，用完随时切回白名单或关闭。
+                  {policy.shellMode === 'unrestricted'
+                    ? '当前处于自由本地 CLI 模式：需本地启动时加 --allow-all-cli 生效。命令以当前系统用户权限运行，建议仅在可信个人仓库或容器内开启。'
+                    : '白名单模式仍以当前系统用户权限运行（已剥离无关敏感环境变量），且 node/python/npm 等解释器可读写目录外文件；需本地启动加 --allowlist-cli 才生效。'}
                 </span>
               </div>
             )}

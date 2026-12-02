@@ -30,7 +30,7 @@ export const DEFAULT_DENIED_PATHS = [
 
 export const DEFAULT_SECURITY_POLICY: SecurityPolicy = {
   readOnly: false,
-  shellMode: 'allowlist',
+  shellMode: 'disabled',
   allowUrlToken: true,
   allowedCommands: [...DEFAULT_ALLOWED_COMMANDS],
   deniedPaths: [...DEFAULT_DENIED_PATHS],

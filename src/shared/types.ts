@@ -24,6 +24,7 @@ export interface AgentMetadata {
   connectedAt?: string;
   lastHeartbeat?: string;
   localShellMode?: ShellMode;
+  localReadOnly?: boolean;
 }
 
 export interface FileDiffPayload {
@@ -89,6 +90,7 @@ export interface BridgeStateSnapshot {
 export interface ConsoleAuthStatus {
   mode: 'open' | 'locked';
   authenticated: boolean;
+  envLocked?: boolean;
 }
 
 export interface InspectorResponse {
