@@ -312,8 +312,10 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     );
     fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'note.txt'), 'note=updated_safe\n', 'utf8');
     fs.writeFileSync(path.join(workspaceDir, '[literal].txt'), 'literal=2\n', 'utf8');
-    // Stage a rename of a sensitive file to a normal filename to verify rename source filtering
-    execFileSync('git', ['mv', '.env.staged', 'renamed-from-secret.txt'], { cwd: workspaceDir });
+    // Stage a safe file AND a rename from root .env.staged INTO a subdirectory to verify scoped diffcore-rename redaction
+    fs.writeFileSync(path.join(workspaceDir, '中文 目录', 'staged-safe.txt'), 'staged_ok=true\n', 'utf8');
+    execFileSync('git', ['add', '中文 目录/staged-safe.txt'], { cwd: workspaceDir });
+    execFileSync('git', ['mv', '.env.staged', '中文 目录/renamed-from-secret.txt'], { cwd: workspaceDir });
 
     cliPath = path.join(tmpRoot, 'geminipro.mjs');
     const script = generateLocalCliScript({
@@ -363,9 +365,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.2.2), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.2.3), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.2\.2/);
+    assert.match(versionOut, /geminipro v1\.2\.3/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -623,11 +625,27 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(literalFileDiff.isError, false);
     assert.match(literalFileDiff.content[0].text, /\+literal=2/);
 
-    // 7. Staged git_diff MUST redact staged rename from .env.staged -> renamed-from-secret.txt
-    const stagedDiff = await callTool('git_diff', { staged: true });
-    assert.equal(stagedDiff.isError, false);
-    assert.ok(!stagedDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
-    assert.match(stagedDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+    // 7. Staged git_diff MUST redact staged rename from root .env.staged -> 中文 目录/renamed-from-secret.txt
+    // across FULL-REPO, DIRECTORY-SCOPED, and DESTINATION-FILE-SCOPED queries
+    const stagedFullDiff = await callTool('git_diff', { staged: true });
+    assert.equal(stagedFullDiff.isError, false);
+    assert.match(stagedFullDiff.content[0].text, /\+staged_ok=true/);
+    assert.ok(!stagedFullDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
+    assert.match(stagedFullDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+
+    const stagedDirDiff = await callTool('git_diff', { staged: true, path: '中文 目录' });
+    assert.equal(stagedDirDiff.isError, false);
+    assert.match(stagedDirDiff.content[0].text, /\+staged_ok=true/);
+    assert.ok(!stagedDirDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
+    assert.match(stagedDirDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
+
+    const stagedTargetFileDiff = await callTool('git_diff', {
+      staged: true,
+      path: '中文 目录/renamed-from-secret.txt',
+    });
+    assert.equal(stagedTargetFileDiff.isError, false);
+    assert.ok(!stagedTargetFileDiff.content[0].text.includes('STAGED_RENAME_SECRET'));
+    assert.match(stagedTargetFileDiff.content[0].text, /1 protected sensitive file diff\(s\) omitted/i);
 
     // 8. git_status MUST hide .env, Unicode/space .env.local, and .env.staged rename while showing crlf.txt
     const statusRes = await callTool('git_status', {});
@@ -898,7 +916,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.2.2, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.2.3, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -907,7 +925,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.2.2');
+    assert.equal(health.version, '1.2.3');
 
     // Malformed JSON to /mcp returns JSON-RPC -32700 WITH CORS headers for allowed origins and 403 for untrusted origins
     const badRes = await fetch(`${base}/mcp`, {

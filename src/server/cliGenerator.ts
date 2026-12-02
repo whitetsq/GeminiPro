@@ -58,7 +58,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.2.2';
+const CLI_VERSION = '1.2.3';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
 const SAFE_ENV_KEYS = [
@@ -855,18 +855,24 @@ async function executeTool(toolName, args = {}) {
       const baseGitArgs = ['--literal-pathspecs', '-c', 'core.quotePath=false', 'diff'];
       if (args.staged) baseGitArgs.push('--cached');
       try {
-        const scopeArgs = [];
+        let requestedScope = null;
         if (typeof args.path === 'string' && args.path.trim()) {
           const { relPath } = resolveSafePath(args.path, { allowMissing: true });
           if (relPath && relPath !== '.') {
-            scopeArgs.push('--', relPath);
+            requestedScope = relPath.replace(/\\\\/g, '/').replace(/\\/+$/, '');
           }
         }
 
+        const isWithinScope = (candidatePath) => {
+          if (!requestedScope) return true;
+          const normalized = String(candidatePath || '').replace(/\\\\/g, '/').replace(/^\\.\\//, '');
+          return normalized === requestedScope || normalized.startsWith(requestedScope + '/');
+        };
+
         // Unified fail-closed pipeline for file, directory, and full-repo diffs:
-        // enumerate changed paths with NUL-delimited --name-status -z first,
-        // drop any protected paths (including rename/copy source & target), then diff only safe literal files.
-        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z', ...scopeArgs], {
+        // ALWAYS run --name-status -z across the FULL repository BEFORE scoping so Git's diffcore-rename
+        // exposes protected rename/copy sources even when the caller queries only the destination file/directory.
+        const metaRaw = execFileSync('git', [...baseGitArgs, '--name-status', '-z'], {
           cwd: ROOT_REAL,
           encoding: 'utf8',
           maxBuffer: 2 * 1024 * 1024,
@@ -882,6 +888,9 @@ async function executeTool(toolName, args = {}) {
           if (code === 'R' || code === 'C') {
             const oldPath = tokens[++i] || '';
             const newPath = tokens[++i] || '';
+            const oldInScope = isWithinScope(oldPath);
+            const newInScope = isWithinScope(newPath);
+            if (!oldInScope && !newInScope) continue;
             if (
               !oldPath ||
               !newPath ||
@@ -891,10 +900,11 @@ async function executeTool(toolName, args = {}) {
               redactedCount += 1;
               continue;
             }
-            safeFilesSet.add(oldPath);
-            safeFilesSet.add(newPath);
+            if (oldInScope) safeFilesSet.add(oldPath);
+            if (newInScope) safeFilesSet.add(newPath);
           } else {
             const filePath = tokens[++i] || '';
+            if (!isWithinScope(filePath)) continue;
             if (!filePath || matchesDeniedPattern(filePath, policy.deniedPaths)) {
               redactedCount += 1;
               continue;

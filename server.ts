@@ -430,7 +430,7 @@ async function handleMcpJsonRpc(
         },
         serverInfo: {
           name: 'GeminiPro MCP Bridge',
-          version: '1.2.2',
+          version: '1.2.3',
         },
       },
     };
@@ -863,7 +863,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.2.2',
+      version: '1.2.3',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
