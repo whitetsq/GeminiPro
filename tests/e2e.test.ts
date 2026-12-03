@@ -411,9 +411,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.4.2), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.4.3), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.4\.2/);
+    assert.match(versionOut, /geminipro v1\.4\.3/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -1318,6 +1318,12 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await waitForHttpOk(`http://127.0.0.1:${port2}/health`);
       const base2 = `http://127.0.0.1:${port2}`;
 
+      // Saved --token works via URL path + HEAD /mcp/<token> returns 200 OK (zero-OAuth direct mode)
+      const headOk = await fetch(`${base2}/mcp/${encodeURIComponent(token1)}`, { method: 'HEAD' });
+      assert.equal(headOk.status, 200);
+      const headNoAuth = await fetch(`${base2}/mcp`, { method: 'HEAD' });
+      assert.equal(headNoAuth.status, 401);
+
       // Saved access token works IMMEDIATELY after restart with zero re-login!
       const pingRes = await fetch(`${base2}/mcp`, {
         method: 'POST',
@@ -1388,6 +1394,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     const redirectUri = 'https://gemini.google.com/oauth/callback';
 
     let clientIdA = '';
+    let clientSecretSavedA = '';
     let accessTokenA = '';
     let refreshTokenA = '';
     let sessionIdA = '';
@@ -1420,13 +1427,15 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         body: JSON.stringify({
           client_name: 'Google',
           redirect_uris: [redirectUri],
-          token_endpoint_auth_method: 'none',
+          token_endpoint_auth_method: 'client_secret_post',
         }),
       });
       assert.equal(regRes.status, 201);
-      const clientA = (await regRes.json()) as { client_id: string };
+      const clientA = (await regRes.json()) as { client_id: string; client_secret?: string };
       clientIdA = clientA.client_id;
+      const clientSecretA = clientA.client_secret || '';
       assert.match(clientIdA, /^gp_cli1\./);
+      assert.match(clientSecretA, /^gp_sec1_/);
 
       const verifier = crypto.randomBytes(32).toString('base64url');
       const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
@@ -1459,6 +1468,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         body: new URLSearchParams({
           grant_type: 'authorization_code',
           client_id: clientIdA,
+          client_secret: clientSecretA,
           code,
           code_verifier: verifier,
           redirect_uri: redirectUri,
@@ -1466,6 +1476,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       });
       assert.equal(tokRes.status, 200);
       const tokData = (await tokRes.json()) as { access_token: string; refresh_token: string };
+      clientSecretSavedA = clientSecretA;
       accessTokenA = tokData.access_token;
       refreshTokenA = tokData.refresh_token;
       assert.match(accessTokenA, /^gp_at1\./);
@@ -1529,13 +1540,14 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       });
       assert.equal(afterDelB.status, 404);
 
-      // 2. Device A's refresh token rotates cleanly on Device B
+      // 2. Device A's confidential refresh token rotates cleanly on Device B (reconstructed client_secret matches!)
       const refResB = await fetch(`${baseB}/oauth/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
           grant_type: 'refresh_token',
           client_id: clientIdA,
+          client_secret: clientSecretSavedA,
           refresh_token: refreshTokenA,
         }),
       });
@@ -1551,6 +1563,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         body: new URLSearchParams({
           grant_type: 'refresh_token',
           client_id: clientIdA,
+          client_secret: clientSecretSavedA,
           refresh_token: refreshTokenA,
         }),
       });
@@ -1756,7 +1769,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.4.2, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.4.3, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -1765,7 +1778,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.4.2');
+    assert.equal(health.version, '1.4.3');
 
     // Relay OPTIONS preflight includes ngrok-skip-browser-warning
     const optRes = await fetch(`${base}/mcp`, {

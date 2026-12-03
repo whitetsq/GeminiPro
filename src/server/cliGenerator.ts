@@ -70,7 +70,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.4.2';
+const CLI_VERSION = '1.4.3';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$/i;
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
@@ -199,6 +199,7 @@ function parseArgs(argv) {
     version: false,
     explicit: {
       port: false,
+      token: false,
       tunnel: false,
       ngrokDomain: false,
       readOnly: false,
@@ -216,8 +217,13 @@ function parseArgs(argv) {
     else if (arg === '--port' || arg === '-p') {
       opts.port = Number(argv[++i] || 3847);
       opts.explicit.port = true;
-    } else if (arg === '--token' || arg === '-t') opts.token = argv[++i] || '';
-    else if (arg === '--relay' || arg === '-r') opts.relay = argv[++i] || '';
+    } else if (arg === '--token' || arg === '-t') {
+      opts.token = String(argv[++i] || '').trim();
+      opts.explicit.token = Boolean(opts.token);
+    } else if (arg.startsWith('--token=')) {
+      opts.token = arg.slice('--token='.length).trim();
+      opts.explicit.token = Boolean(opts.token);
+    } else if (arg === '--relay' || arg === '-r') opts.relay = argv[++i] || '';
     else if (arg === '--tunnel') {
       opts.tunnel = String(argv[++i] || '').trim().toLowerCase();
       opts.tunnelExplicit = true;
@@ -339,6 +345,9 @@ if (!cli.noConfig && !cli.resetConfig && !cli.relay) {
     if (!cli.explicit.port && Number.isInteger(saved.port) && saved.port >= 1 && saved.port <= 65535) {
       cli.port = saved.port;
     }
+    if (!cli.explicit.token && typeof saved.token === 'string' && saved.token.trim()) {
+      cli.token = saved.token.trim();
+    }
     if (!cli.explicit.tunnel && typeof saved.tunnel === 'string' && VALID_TUNNEL_PROVIDERS.has(saved.tunnel)) {
       cli.tunnel = saved.tunnel;
       if (cli.tunnel === 'none') cli.noTunnel = true;
@@ -416,6 +425,7 @@ if (cli.saveConfig) {
       shellMode: cli.shellMode,
       allowUrlToken: Boolean(cli.allowUrlToken),
       extraAllowedCommands: Array.from(new Set(cli.extraAllowedCommands)),
+      ...(cli.token ? { token: cli.token } : {}),
       ...(cli.syncKey ? { syncKey: cli.syncKey } : {}),
     });
     console.log(\`[GeminiPro] Saved default launch config to \${CONFIG_FILE}. Next time just run: node geminipro.mjs --dir .\`);
@@ -1511,6 +1521,7 @@ function startLocalDirectMode() {
   const terminatedSessions = new Set();
   const OAUTH_APPROVAL_CODE = crypto.randomBytes(9).toString('base64url');
   const SYNC_KEY = cli.syncKey || '';
+  const SESSION_SIGNING_SECRET = SYNC_KEY || (cli.token ? ACTIVE_TOKEN : '');
   const SYNC_KEY_ID = SYNC_KEY
     ? crypto.createHash('sha256').update(\`geminipro-sync-id-v1:\${SYNC_KEY}\`, 'utf8').digest('hex').slice(0, 8)
     : '';
@@ -1538,22 +1549,28 @@ function startLocalDirectMode() {
   const revokedRefreshJtis = new Map();
   const oauthFailedApprovals = new Map();
 
-  function deriveOAuthSigningKey(purpose) {
-    return crypto.createHmac('sha256', SYNC_KEY).update(\`geminipro-oauth-v1:\${purpose}\`, 'utf8').digest();
+  function deriveOAuthSigningKey(purpose, secretOverride = '') {
+    const keyMaterial = secretOverride || SYNC_KEY;
+    return crypto.createHmac('sha256', keyMaterial).update(\`geminipro-oauth-v1:\${purpose}\`, 'utf8').digest();
   }
 
-  function signOAuthToken(prefix, purpose, payloadObj) {
+  function deriveOAuthClientSecret(clientId) {
+    return \`gp_sec1_\${crypto.createHmac('sha256', deriveOAuthSigningKey('client-secret')).update(clientId, 'utf8').digest('base64url')}\`;
+  }
+
+  function signOAuthToken(prefix, purpose, payloadObj, secretOverride = '') {
     const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
-    const sig = crypto.createHmac('sha256', deriveOAuthSigningKey(purpose)).update(\`\${prefix}.\${encoded}\`, 'utf8').digest('base64url');
+    const sig = crypto.createHmac('sha256', deriveOAuthSigningKey(purpose, secretOverride)).update(\`\${prefix}.\${encoded}\`, 'utf8').digest('base64url');
     return \`\${prefix}.\${encoded}.\${sig}\`;
   }
 
-  function verifySignedOAuthToken(token, prefix, purpose, requireExp = true) {
-    if (!SYNC_KEY || typeof token !== 'string') return null;
+  function verifySignedOAuthToken(token, prefix, purpose, requireExp = true, secretOverride = '') {
+    const keyMaterial = secretOverride || SYNC_KEY;
+    if (!keyMaterial || typeof token !== 'string') return null;
     const parts = token.split('.');
     if (parts.length !== 3 || parts[0] !== prefix || !parts[1] || !parts[2]) return null;
     const expectedSig = crypto
-      .createHmac('sha256', deriveOAuthSigningKey(purpose))
+      .createHmac('sha256', deriveOAuthSigningKey(purpose, keyMaterial))
       .update(\`\${prefix}.\${parts[1]}\`, 'utf8')
       .digest('base64url');
     if (!timingSafeEqualStr(parts[2], expectedSig)) return null;
@@ -1572,12 +1589,14 @@ function startLocalDirectMode() {
     if (direct) return direct;
     if (SYNC_KEY && typeof clientId === 'string' && clientId.startsWith('gp_cli1.')) {
       const p = verifySignedOAuthToken(clientId, 'gp_cli1', 'client', false);
-      if (p && typeof p.n === 'string' && Array.isArray(p.r) && p.m === 'none') {
+      const validMethod = p && (p.m === 'none' || p.m === 'client_secret_post' || p.m === 'client_secret_basic');
+      if (p && typeof p.n === 'string' && Array.isArray(p.r) && validMethod) {
         const reconstructed = {
           clientId,
+          clientSecret: p.m === 'none' ? undefined : deriveOAuthClientSecret(clientId),
           clientName: p.n.slice(0, 120),
           redirectUris: p.r.filter((u) => typeof u === 'string'),
-          tokenEndpointAuthMethod: 'none',
+          tokenEndpointAuthMethod: p.m,
           createdAt: typeof p.iat === 'number' ? p.iat : Date.now(),
         };
         oauthClients.set(clientId, reconstructed);
@@ -1951,8 +1970,8 @@ function startLocalDirectMode() {
   function isValidSessionId(sid) {
     if (!sid || terminatedSessions.has(sid)) return false;
     if (activeSessions.has(sid)) return true;
-    if (SYNC_KEY && sid.startsWith('gp_sid1.')) {
-      const payload = verifySignedOAuthToken(sid, 'gp_sid1', 'session', true);
+    if (SESSION_SIGNING_SECRET && sid.startsWith('gp_sid1.')) {
+      const payload = verifySignedOAuthToken(sid, 'gp_sid1', 'session', true, SESSION_SIGNING_SECRET);
       if (payload) {
         activeSessions.add(sid);
         if (activeSessions.size > 200) {
@@ -2122,16 +2141,19 @@ function startLocalDirectMode() {
         }
       }
       let clientId = \`gp_cli_\${crypto.randomBytes(16).toString('hex')}\`;
-      const clientSecret = tokenMethod === 'none' ? undefined : \`gp_sec_\${crypto.randomBytes(24).toString('hex')}\`;
-      if (SYNC_KEY && tokenMethod === 'none') {
+      let clientSecret = tokenMethod === 'none' ? undefined : \`gp_sec_\${crypto.randomBytes(24).toString('hex')}\`;
+      if (SYNC_KEY) {
         const signedClient = signOAuthToken('gp_cli1', 'client', {
           n: clientName,
           r: rawUris,
-          m: 'none',
+          m: tokenMethod,
           iat: Date.now(),
         });
         if (signedClient.length <= 1024) {
           clientId = signedClient;
+          if (tokenMethod !== 'none') {
+            clientSecret = deriveOAuthClientSecret(clientId);
+          }
         }
       }
       oauthClients.set(clientId, { clientId, clientSecret, clientName, redirectUris: rawUris, tokenEndpointAuthMethod: tokenMethod, createdAt: Date.now() });
@@ -2471,7 +2493,7 @@ function startLocalDirectMode() {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...corsOriginHeaders,
-        'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Methods': 'POST, HEAD, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept, ngrok-skip-browser-warning',
       });
       res.end();
@@ -2487,7 +2509,19 @@ function startLocalDirectMode() {
         'WWW-Authenticate': \`Bearer realm="GeminiPro MCP", resource_metadata="\${base}/.well-known/oauth-protected-resource"\`,
         ...corsOriginHeaders,
       });
-      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (sid && !isValidSessionId(sid)) {
+        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', Allow: 'POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
+      res.end();
       return;
     }
 
@@ -2521,7 +2555,7 @@ function startLocalDirectMode() {
         res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
         return;
       }
-      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, DELETE, OPTIONS', ...corsOriginHeaders });
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end(JSON.stringify({ error: 'Method Not Allowed. Use POST for MCP Streamable HTTP.' }));
       return;
     }
@@ -2578,8 +2612,8 @@ function startLocalDirectMode() {
       }
       if (method === 'initialize') {
         const now = Date.now();
-        const sessionId = SYNC_KEY
-          ? signOAuthToken('gp_sid1', 'session', { jti: crypto.randomBytes(8).toString('base64url'), iat: now, exp: now + ACCESS_TOKEN_TTL_SEC * 1000 })
+        const sessionId = SESSION_SIGNING_SECRET
+          ? signOAuthToken('gp_sid1', 'session', { jti: crypto.randomBytes(8).toString('base64url'), iat: now, exp: now + ACCESS_TOKEN_TTL_SEC * 1000 }, SESSION_SIGNING_SECRET)
           : crypto.randomUUID();
         activeSessions.add(sessionId);
         if (activeSessions.size > 200) {
@@ -2752,12 +2786,12 @@ function startLocalDirectMode() {
     activePublicBase = cleanBase;
     console.log('');
     console.log(\`>>> PUBLIC HTTPS ENDPOINT READY FOR GEMINI WEB (\${providerName}) <<<\`);
-    console.log(\`  MCP Server URL (OAuth 2.1): \${cleanBase}/mcp\`);
-    console.log(\`  OAuth Approval Code       : \${OAUTH_APPROVAL_CODE}\`);
-    console.log(\`  Bearer Token (CLI/Header) : \${ACTIVE_TOKEN}\`);
     if (policy.allowUrlToken) {
-      console.log(\`  Quick Paste URL (Legacy)  : \${cleanBase}/mcp/\${ACTIVE_TOKEN}\`);
+      console.log(\`  [Recommended] Direct URL (No OAuth / Zero Code): \${cleanBase}/mcp/\${ACTIVE_TOKEN}\`);
     }
+    console.log(\`  MCP Server URL (OAuth 2.1)                     : \${cleanBase}/mcp\`);
+    console.log(\`  OAuth Approval Code                            : \${OAUTH_APPROVAL_CODE}\`);
+    console.log(\`  Bearer Token (CLI/Header)                      : \${ACTIVE_TOKEN}\`);
     if (providerName === 'ngrok' && !cli.ngrokDomain) {
       console.log('  Tip: Pass --ngrok-domain <your-static.ngrok-free.app> to keep the MCP URL fixed across restarts.');
     }
