@@ -875,7 +875,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.4.1',
+      version: '1.4.2',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });

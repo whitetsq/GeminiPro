@@ -1,7 +1,7 @@
 {
   "name": "geminipro",
   "private": true,
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Lightweight local CLI and Streamable HTTP MCP bridge connecting your local codebase and CLI tools directly to Gemini web.",
   "license": "MIT",
   "type": "module",

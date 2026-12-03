@@ -70,8 +70,9 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.4.1';
+const CLI_VERSION = '1.4.2';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
+const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$/i;
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
 const ALLOWED_CMD_NAME_RE = /^[a-zA-Z0-9._+-]+$/;
 const SAFE_ENV_KEYS = [
@@ -536,6 +537,12 @@ function matchesDeniedPattern(relPath, patterns) {
 function resolveSafePath(inputPath, { allowMissing = false } = {}) {
   const rel = String(inputPath ?? '').trim();
   if (!rel) throw new Error('Path is required.');
+  if (process.platform === 'win32') {
+    const segs = rel.split(/[\\\\/]+/).filter(Boolean);
+    if (segs.some((s) => WIN_RESERVED_DEVICE_RE.test(s))) {
+      throw new Error(\`Access denied: Windows reserved device name cannot be accessed ("\${rel}").\`);
+    }
+  }
   const candidate = path.resolve(ROOT_REAL, rel);
   if (candidate !== ROOT_REAL && !candidate.startsWith(ROOT_REAL + path.sep)) {
     throw new Error(\`Access denied: path escapes workspace root ("\${rel}").\`);
@@ -692,6 +699,7 @@ function walkFiles(dirAbs, maxDepth = 3, currentDepth = 0, out = [], limit = 400
   for (const entry of entries) {
     if (out.length >= limit) break;
     if (entry.isSymbolicLink()) continue;
+    if (process.platform === 'win32' && WIN_RESERVED_DEVICE_RE.test(entry.name)) continue;
     if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
     const full = path.join(dirAbs, entry.name);
     const rel = path.relative(ROOT_REAL, full).replace(/\\\\/g, '/');
@@ -712,6 +720,8 @@ function getGitBranch() {
       cwd: ROOT_REAL,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      windowsHide: true,
     }).trim();
   } catch {
     return 'not-a-git-repo';
@@ -834,12 +844,16 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
           child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', winTarget.resolved, ...parts.slice(1)], {
             cwd: ROOT_REAL,
             shell: false,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
             env: safeEnv,
           });
         } else {
           child = spawn(winTarget.resolved, parts.slice(1), {
             cwd: ROOT_REAL,
             shell: false,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
             env: safeEnv,
           });
         }
@@ -847,6 +861,7 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
         child = spawn(executable, parts.slice(1), {
           cwd: ROOT_REAL,
           shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
           env: safeEnv,
         });
       }
@@ -857,6 +872,8 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
       child = spawn(shellBin, shellArgs, {
         cwd: ROOT_REAL,
         shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
         env: buildSafeSubprocessEnv(),
       });
     }
@@ -864,14 +881,57 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let settled = false;
     let killFallbackTimer = null;
+    let forceSettleTimer = null;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
+    const cleanupTimers = () => {
+      clearTimeout(timer);
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
+    };
+
+    const finishOk = (code) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      const outputPayload = {
+        command: trimmed,
+        exitCode: code,
+        stdout: stdout.trimEnd(),
+        stderr: stderr.trimEnd(),
+        timedOut,
+      };
+      const parts = [\`$ \${trimmed}\`, \`Exit code: \${code ?? 'null'}\${timedOut ? ' (TIMED OUT)' : ''}\`];
+      if (outputPayload.stdout) parts.push('', 'STDOUT:', outputPayload.stdout);
+      if (outputPayload.stderr) parts.push('', 'STDERR:', outputPayload.stderr);
+      resolve({ text: parts.join('\\n'), commandOutput: outputPayload });
+    };
+
+    const killProcessTree = () => {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+        } catch {}
+      }
+      try { child.kill('SIGTERM'); } catch {}
       killFallbackTimer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
       }, 1500);
+      // Never hang indefinitely even if a detached grandchild holds stdout/stderr pipes open
+      forceSettleTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finishOk(null);
+      }, 2500);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree();
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk) => {
@@ -886,25 +946,14 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
       reject(new Error(\`Failed to start command: \${err.message}\`));
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
-      const outputPayload = {
-        command: trimmed,
-        exitCode: code,
-        stdout: stdout.trimEnd(),
-        stderr: stderr.trimEnd(),
-        timedOut,
-      };
-      const parts = [\`$ \${trimmed}\`, \`Exit code: \${code ?? 'null'}\${timedOut ? ' (TIMED OUT)' : ''}\`];
-      if (outputPayload.stdout) parts.push('', 'STDOUT:', outputPayload.stdout);
-      if (outputPayload.stderr) parts.push('', 'STDERR:', outputPayload.stderr);
-      resolve({ text: parts.join('\\n'), commandOutput: outputPayload });
+      finishOk(code);
     });
   });
 }
@@ -1100,6 +1149,8 @@ async function executeTool(toolName, args = {}) {
             cwd: ROOT_REAL,
             encoding: 'utf8',
             maxBuffer: 2 * 1024 * 1024,
+            timeout: 10000,
+            windowsHide: true,
           }
         );
         const tokens = raw.split('\\u0000');
@@ -1176,6 +1227,8 @@ async function executeTool(toolName, args = {}) {
           cwd: ROOT_REAL,
           encoding: 'utf8',
           maxBuffer: 2 * 1024 * 1024,
+          timeout: 10000,
+          windowsHide: true,
         });
         const tokens = metaRaw.split('\\u0000');
         const safeFilesSet = new Set();
@@ -1224,6 +1277,8 @@ async function executeTool(toolName, args = {}) {
             cwd: ROOT_REAL,
             encoding: 'utf8',
             maxBuffer: 2 * 1024 * 1024,
+            timeout: 10000,
+            windowsHide: true,
           });
           if (chunk) diffChunks.push(chunk);
           if (diffChunks.join('').length >= maxOut) break;
@@ -1453,11 +1508,15 @@ function startRelayMode(relayUrl) {
 // -------------------- Mode 2: Local Direct Streamable HTTP Server --------------------
 function startLocalDirectMode() {
   const activeSessions = new Set();
+  const terminatedSessions = new Set();
   const OAUTH_APPROVAL_CODE = crypto.randomBytes(9).toString('base64url');
   const SYNC_KEY = cli.syncKey || '';
+  const SYNC_KEY_ID = SYNC_KEY
+    ? crypto.createHash('sha256').update(\`geminipro-sync-id-v1:\${SYNC_KEY}\`, 'utf8').digest('hex').slice(0, 8)
+    : '';
   const BUILTIN_OAUTH_CLIENT_ID = 'geminipro-mcp-client';
-  const ACCESS_TOKEN_TTL_SEC = 86400; // 24 hours for uninterrupted daily coding sessions
-  const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const ACCESS_TOKEN_TTL_SEC = 30 * 86400; // 30 days for uninterrupted multi-day sessions (revoke via --reset-oauth or changing --sync-key)
+  const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
   const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
   const CONSENT_TTL_MS = 15 * 60 * 1000;
 
@@ -1837,15 +1896,73 @@ function startLocalDirectMode() {
     };
   }
 
-  function verifyOAuthAccessToken(candidate) {
-    if (!candidate) return false;
-    if (SYNC_KEY && candidate.startsWith('gp_at1.')) {
-      return Boolean(verifySignedOAuthToken(candidate, 'gp_at1', 'access', true));
+  function diagnoseOAuthAccessToken(candidate) {
+    if (!candidate) return { ok: false, reason: 'empty token' };
+    if (candidate.startsWith('gp_at1.')) {
+      if (!SYNC_KEY) {
+        return {
+          ok: false,
+          reason: 'received multi-device token (gp_at1.*) but --sync-key is NOT enabled on this computer',
+        };
+      }
+      const parts = candidate.split('.');
+      if (parts.length !== 3 || !parts[1] || !parts[2]) {
+        return { ok: false, reason: 'malformed multi-device token (gp_at1.*)' };
+      }
+      const expectedSig = crypto
+        .createHmac('sha256', deriveOAuthSigningKey('access'))
+        .update(\`gp_at1.\${parts[1]}\`, 'utf8')
+        .digest('base64url');
+      if (!timingSafeEqualStr(parts[2], expectedSig)) {
+        return {
+          ok: false,
+          reason: \`multi-device token signature mismatch (this computer Key ID is \${SYNC_KEY_ID}; check --sync-key matches the machine that authorized Gemini)\`,
+        };
+      }
+      try {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        if (!payload || typeof payload !== 'object' || typeof payload.exp !== 'number') {
+          return { ok: false, reason: 'invalid multi-device token payload' };
+        }
+        if (payload.exp <= Date.now()) {
+          return { ok: false, reason: 'multi-device access token expired (re-authorize in Gemini Web)' };
+        }
+        return { ok: true, reason: 'ok' };
+      } catch {
+        return { ok: false, reason: 'corrupted multi-device token payload' };
+      }
     }
-    if (!candidate.startsWith('gp_at_')) return false;
-    pruneOAuthExpired();
-    const rec = oauthAccessTokens.get(candidate);
-    return Boolean(rec && rec.expiresAt > Date.now());
+    if (candidate.startsWith('gp_at_')) {
+      pruneOAuthExpired();
+      const rec = oauthAccessTokens.get(candidate);
+      if (rec && rec.expiresAt > Date.now()) {
+        return { ok: true, reason: 'ok' };
+      }
+      return {
+        ok: false,
+        reason: SYNC_KEY
+          ? 'received legacy single-device token (gp_at_*) not in local oauth-state.json; remove & re-add GeminiPro Local Bridge in Gemini Web once so it switches to --sync-key tokens'
+          : 'local access token (gp_at_*) not found or expired in oauth-state.json (re-authorize in Gemini Web or enable --sync-key across devices)',
+      };
+    }
+    return { ok: false, reason: 'unrecognized Bearer token (does not match current session token or OAuth token)' };
+  }
+
+  function isValidSessionId(sid) {
+    if (!sid || terminatedSessions.has(sid)) return false;
+    if (activeSessions.has(sid)) return true;
+    if (SYNC_KEY && sid.startsWith('gp_sid1.')) {
+      const payload = verifySignedOAuthToken(sid, 'gp_sid1', 'session', true);
+      if (payload) {
+        activeSessions.add(sid);
+        if (activeSessions.size > 200) {
+          const oldest = activeSessions.values().next().value;
+          if (oldest) activeSessions.delete(oldest);
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   function isAllowedOrigin(req) {
@@ -1871,22 +1988,27 @@ function startLocalDirectMode() {
     );
   }
 
-  function verifyRequestAuth(req, urlObj) {
+  function diagnoseRequestAuth(req, urlObj) {
     const authHeader = req.headers.authorization || '';
     if (authHeader.startsWith('Bearer ')) {
       const candidate = authHeader.slice(7).trim();
-      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN) || verifyOAuthAccessToken(candidate)) return true;
+      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN)) return { ok: true, reason: 'ok' };
+      return diagnoseOAuthAccessToken(candidate);
     }
     if (policy.allowUrlToken) {
       const match = urlObj.pathname.match(/^\\/mcp\\/([^/]+)$/);
-      if (match && timingSafeEqualStr(decodeURIComponent(match[1]), ACTIVE_TOKEN)) {
-        return true;
+      if (match) {
+        if (timingSafeEqualStr(decodeURIComponent(match[1]), ACTIVE_TOKEN)) {
+          return { ok: true, reason: 'ok' };
+        }
+        return { ok: false, reason: 'URL path token does not match current session token' };
       }
     }
-    return false;
+    return { ok: false, reason: 'missing Authorization: Bearer header' };
   }
 
   const server = http.createServer(async (req, res) => {
+    try {
     const urlObj = new URL(req.url || '/', \`http://127.0.0.1:\${cli.port}\`);
     const pathname = urlObj.pathname;
 
@@ -2356,7 +2478,9 @@ function startLocalDirectMode() {
       return;
     }
 
-    if (!verifyRequestAuth(req, urlObj)) {
+    const authCheck = diagnoseRequestAuth(req, urlObj);
+    if (!authCheck.ok) {
+      console.warn(\`[MCP] 401 Unauthorized (\${req.method} \${pathname}): \${authCheck.reason}\`);
       const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
       res.writeHead(401, {
         'Content-Type': 'application/json',
@@ -2374,12 +2498,17 @@ function startLocalDirectMode() {
         res.end(JSON.stringify({ error: 'Mcp-Session-Id header is required.' }));
         return;
       }
-      if (!activeSessions.has(sid)) {
+      if (!isValidSessionId(sid)) {
         res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
         return;
       }
       activeSessions.delete(sid);
+      terminatedSessions.add(sid);
+      if (terminatedSessions.size > 500) {
+        const oldest = terminatedSessions.values().next().value;
+        if (oldest) terminatedSessions.delete(oldest);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -2387,7 +2516,7 @@ function startLocalDirectMode() {
 
     if (req.method !== 'POST') {
       const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (sid && !activeSessions.has(sid)) {
+      if (sid && !isValidSessionId(sid)) {
         res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
         return;
@@ -2426,7 +2555,8 @@ function startLocalDirectMode() {
       ? req.headers['mcp-session-id'].trim()
       : '';
 
-    if (sessionHeader && !activeSessions.has(sessionHeader)) {
+    if (sessionHeader && !isValidSessionId(sessionHeader)) {
+      console.warn(\`[MCP] 404 Session not found or terminated (\${req.method} \${pathname})\`);
       res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(
         JSON.stringify({
@@ -2447,14 +2577,17 @@ function startLocalDirectMode() {
         return { isNotification: true, payload: null, headers: {} };
       }
       if (method === 'initialize') {
-        const sessionId = crypto.randomUUID();
+        const now = Date.now();
+        const sessionId = SYNC_KEY
+          ? signOAuthToken('gp_sid1', 'session', { jti: crypto.randomBytes(8).toString('base64url'), iat: now, exp: now + ACCESS_TOKEN_TTL_SEC * 1000 })
+          : crypto.randomUUID();
         activeSessions.add(sessionId);
         if (activeSessions.size > 200) {
           const oldest = activeSessions.values().next().value;
           if (oldest) activeSessions.delete(oldest);
         }
         const protocolVersion = params?.protocolVersion || '2025-03-26';
-        console.log(\`[MCP] Initialized session \${sessionId} (\${params?.clientInfo?.name || 'client'})\`);
+        console.log(\`[MCP] Initialized session (\${params?.clientInfo?.name || 'client'})\`);
         return {
           isNotification: false,
           headers: { 'Mcp-Session-Id': sessionId },
@@ -2546,6 +2679,15 @@ function startLocalDirectMode() {
       return;
     }
     sendRpcResponse(req, res, single.payload, outHeaders);
+    } catch (err) {
+      console.error('[HTTP] Unhandled request error:', err?.message || err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+      }
+      if (!res.writableEnded) {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal server error' } }));
+      }
+    }
   });
 
   function listenWithFallback(port, attemptsLeft = 10) {
@@ -2571,7 +2713,7 @@ function startLocalDirectMode() {
       console.log(\`  Local Endpoint (OAuth 2.1 / Header): http://127.0.0.1:\${port}/mcp\`);
       console.log(\`  OAuth Approval Code (Gemini Web)   : \${OAUTH_APPROVAL_CODE}\`);
       if (SYNC_KEY) {
-        console.log('  Multi-Device OAuth Sync            : ENABLED (stateless HMAC-SHA256, zero file copy)');
+        console.log(\`  Multi-Device OAuth Sync            : ENABLED (Key ID: \${SYNC_KEY_ID} — must match across devices)\`);
       }
       console.log(\`  Bearer Token                       : \${ACTIVE_TOKEN}\`);
       if (policy.allowUrlToken) {

@@ -411,9 +411,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.4.1), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.4.2), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.4\.1/);
+    assert.match(versionOut, /geminipro v1\.4\.2/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -1297,7 +1297,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       });
       assert.equal(tokRes.status, 200);
       const tokData = (await tokRes.json()) as { access_token: string; refresh_token: string; expires_in: number };
-      assert.equal(tokData.expires_in, 86400);
+      assert.equal(tokData.expires_in, 30 * 86400);
       savedAccessToken = tokData.access_token;
       savedRefreshToken = tokData.refresh_token;
     } finally {
@@ -1390,6 +1390,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     let clientIdA = '';
     let accessTokenA = '';
     let refreshTokenA = '';
+    let sessionIdA = '';
 
     // Device A: completes OAuth 2.1 flow using --sync-key as approval_secret
     const portA = await getFreePort();
@@ -1409,9 +1410,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await waitForHttpOk(`http://127.0.0.1:${portA}/health`);
       const baseA = `http://127.0.0.1:${portA}`;
 
-      // Startup banner never prints raw syncKey in plaintext
+      // Startup banner never prints raw syncKey in plaintext, prints Key ID fingerprint
       assert.doesNotMatch(stdoutA, new RegExp(syncKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-      assert.match(stdoutA, /Multi-Device OAuth Sync\s*:\s*ENABLED/);
+      assert.match(stdoutA, /Multi-Device OAuth Sync\s*:\s*ENABLED \(Key ID: [0-9a-f]{8}/);
 
       const regRes = await fetch(`${baseA}/oauth/register`, {
         method: 'POST',
@@ -1469,6 +1470,16 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       refreshTokenA = tokData.refresh_token;
       assert.match(accessTokenA, /^gp_at1\./);
       assert.match(refreshTokenA, /^gp_rt1\./);
+
+      // Initialize MCP session on Device A -> receives signed gp_sid1.* Mcp-Session-Id
+      const initA = await fetch(`${baseA}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessTokenA}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+      });
+      assert.equal(initA.status, 200);
+      sessionIdA = initA.headers.get('mcp-session-id') || '';
+      assert.match(sessionIdA, /^gp_sid1\./);
     } finally {
       await stopChild(procA);
     }
@@ -1487,15 +1498,36 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await waitForHttpOk(`http://127.0.0.1:${portB}/health`);
       const baseB = `http://127.0.0.1:${portB}`;
 
-      // 1. Device A's access token works IMMEDIATELY on Device B with zero file copy
+      // 1. Device A's access token AND signed Mcp-Session-Id work IMMEDIATELY on Device B with zero file copy
       const mcpResB = await fetch(`${baseB}/mcp`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessTokenA}` },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessTokenA}`,
+          'Mcp-Session-Id': sessionIdA,
+        },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
       });
       assert.equal(mcpResB.status, 200);
       const toolsB = (await mcpResB.json()) as { result: { tools: Array<{ name: string }> } };
       assert.ok(toolsB.result.tools.some((t) => t.name === 'list_files'));
+
+      // Explicit DELETE terminates even a signed Mcp-Session-Id and returns 404 thereafter
+      const delB = await fetch(`${baseB}/mcp`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessTokenA}`, 'Mcp-Session-Id': sessionIdA },
+      });
+      assert.equal(delB.status, 200);
+      const afterDelB = await fetch(`${baseB}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessTokenA}`,
+          'Mcp-Session-Id': sessionIdA,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }),
+      });
+      assert.equal(afterDelB.status, 404);
 
       // 2. Device A's refresh token rotates cleanly on Device B
       const refResB = await fetch(`${baseB}/oauth/token`, {
@@ -1540,7 +1572,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await stopChild(procB);
     }
 
-    // Device C: DIFFERENT --sync-key rejects Device A's access token (401) and refresh token (400)
+    // Device C: DIFFERENT --sync-key rejects Device A's access token (401 with diagnostic log) and refresh token (400)
     const portC = await getFreePort();
     const procC = spawn(
       process.execPath,
@@ -1550,6 +1582,10 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         env: { ...process.env, GEMINIPRO_STATE_DIR: stateDirC },
       }
     );
+    let stderrC = '';
+    procC.stderr?.on('data', (chunk) => {
+      stderrC += String(chunk);
+    });
     try {
       await waitForHttpOk(`http://127.0.0.1:${portC}/health`);
       const baseC = `http://127.0.0.1:${portC}`;
@@ -1560,6 +1596,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
       });
       assert.equal(rejectMcpC.status, 401);
+      assert.match(stderrC, /signature mismatch/i);
 
       const rejectRefC = await fetch(`${baseC}/oauth/token`, {
         method: 'POST',
@@ -1719,7 +1756,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.4.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.4.2, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -1728,7 +1765,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.4.1');
+    assert.equal(health.version, '1.4.2');
 
     // Relay OPTIONS preflight includes ngrok-skip-browser-warning
     const optRes = await fetch(`${base}/mcp`, {
