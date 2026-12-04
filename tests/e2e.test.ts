@@ -411,9 +411,9 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.5.0), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.5.1), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.5\.0/);
+    assert.match(versionOut, /geminipro v1\.5\.1/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
@@ -567,12 +567,33 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
     assert.equal(delMissing.status, 400);
 
-    // DELETE valid session WITHOUT Authorization header (Gemini Web session teardown pattern) -> 200 (no spurious 401!)
+    // GET /mcp with Accept: text/event-stream + valid Mcp-Session-Id opens 200 SSE stream (stops Gemini Web 405 retry loops!)
+    const sseController = new AbortController();
+    const getSseRes = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${fixedToken}`,
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': sid,
+      },
+      signal: sseController.signal,
+    });
+    assert.equal(getSseRes.status, 200);
+    assert.match(getSseRes.headers.get('content-type') || '', /text\/event-stream/);
+    const sseReader = getSseRes.body?.getReader();
+    assert.ok(sseReader);
+    const firstSseChunk = await sseReader.read();
+    assert.match(new TextDecoder().decode(firstSseChunk.value), /^: ok\n\n/);
+
+    // DELETE valid session WITHOUT Authorization header (Gemini Web session teardown pattern) -> 200 (no spurious 401!) and closes SSE stream
     const delRes = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
       method: 'DELETE',
       headers: { 'Mcp-Session-Id': sid },
     });
     assert.equal(delRes.status, 200);
+    const sseAfterDel = await sseReader.read();
+    assert.equal(sseAfterDel.done, true);
+    sseController.abort();
 
     // Repeat DELETE -> 404 (not 401!)
     const delAgain = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
@@ -1833,7 +1854,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.5.0, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.5.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -1842,7 +1863,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.5.0');
+    assert.equal(health.version, '1.5.1');
 
     // Relay OPTIONS preflight includes ngrok-skip-browser-warning
     const optRes = await fetch(`${base}/mcp`, {

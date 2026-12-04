@@ -72,7 +72,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.5.0';
+const CLI_VERSION = '1.5.1';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$/i;
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
@@ -1561,6 +1561,13 @@ function startRelayMode(relayUrl) {
 function startLocalDirectMode() {
   const activeSessions = new Set();
   const terminatedSessions = new Set();
+  const activeSseStreams = new Set();
+  const closeSseEntry = (entry) => {
+    if (!entry) return;
+    activeSseStreams.delete(entry);
+    try { clearInterval(entry.heartbeat); } catch {}
+    try { if (!entry.res.writableEnded) entry.res.end(); } catch {}
+  };
   const OAUTH_APPROVAL_CODE = crypto.randomBytes(9).toString('base64url');
   const SYNC_KEY = cli.syncKey || '';
   const SESSION_SIGNING_SECRET = SYNC_KEY || (cli.token ? ACTIVE_TOKEN : '');
@@ -2562,8 +2569,8 @@ function startLocalDirectMode() {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...corsOriginHeaders,
-        'Access-Control-Allow-Methods': 'POST, HEAD, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept, ngrok-skip-browser-warning',
+        'Access-Control-Allow-Methods': 'GET, POST, HEAD, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept, Last-Event-ID, ngrok-skip-browser-warning',
       });
       res.end();
       return;
@@ -2605,6 +2612,9 @@ function startLocalDirectMode() {
         const oldest = terminatedSessions.values().next().value;
         if (oldest) terminatedSessions.delete(oldest);
       }
+      for (const entry of Array.from(activeSseStreams)) {
+        if (entry.sid === sid) closeSseEntry(entry);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -2629,8 +2639,54 @@ function startLocalDirectMode() {
         res.end();
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json', Allow: 'POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
+      res.writeHead(200, { 'Content-Type': 'application/json', Allow: 'GET, POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end();
+      return;
+    }
+
+    if (req.method === 'GET') {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (sid && !isValidSessionId(sid)) {
+        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
+        return;
+      }
+      const accept = String(req.headers.accept || '').toLowerCase();
+      if (accept.includes('text/event-stream') || Boolean(sid)) {
+        if (activeSseStreams.size >= 30) {
+          const oldest = activeSseStreams.values().next().value;
+          if (oldest) closeSseEntry(oldest);
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          ...(sid ? { 'Mcp-Session-Id': sid } : {}),
+          ...corsOriginHeaders,
+        });
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        res.write(': ok\\n\\n');
+        const heartbeat = setInterval(() => {
+          if (res.writableEnded) {
+            closeSseEntry(entry);
+            return;
+          }
+          try {
+            res.write(': ping\\n\\n');
+          } catch {
+            closeSseEntry(entry);
+          }
+        }, 15_000);
+        heartbeat.unref();
+        const entry = { sid, res, heartbeat };
+        activeSseStreams.add(entry);
+        req.on('close', () => closeSseEntry(entry));
+        res.on('close', () => closeSseEntry(entry));
+        return;
+      }
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
+      res.end(JSON.stringify({ error: 'Method Not Allowed. Send Accept: text/event-stream for GET SSE or use POST for JSON-RPC.' }));
       return;
     }
 
@@ -2641,7 +2697,7 @@ function startLocalDirectMode() {
         res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
         return;
       }
-      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end(JSON.stringify({ error: 'Method Not Allowed. Use POST for MCP Streamable HTTP.' }));
       return;
     }
@@ -2873,8 +2929,10 @@ function startLocalDirectMode() {
   }
 
   function listenWithFallback(port, attemptsLeft = 10) {
+    server.removeAllListeners('listening');
     server.once('error', (err) => {
       if (err.code === 'EADDRINUSE' && attemptsLeft > 0) {
+        server.removeAllListeners('listening');
         console.warn(\`[GeminiPro] Port \${port} is busy, trying \${port + 1}...\`);
         listenWithFallback(port + 1, attemptsLeft - 1);
       } else {
@@ -2922,6 +2980,9 @@ function startLocalDirectMode() {
   const shutdownDirect = () => {
     clearTunnelPollTimers();
     clearPidFile();
+    for (const entry of Array.from(activeSseStreams)) {
+      closeSseEntry(entry);
+    }
     if (activeTunnel) {
       if (process.platform === 'win32' && activeTunnel.pid) {
         try {

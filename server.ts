@@ -875,7 +875,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.5.0',
+      version: '1.5.1',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
@@ -1359,9 +1359,39 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found or terminated. Call initialize to start a new session.' });
       return;
     }
-    res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+    const accept = String(req.headers.accept || '').toLowerCase();
+    if (accept.includes('text/event-stream') || Boolean(sid)) {
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (sid) res.setHeader('Mcp-Session-Id', sid);
+      res.flushHeaders?.();
+      res.write(': ok\n\n');
+      const heartbeat = setInterval(() => {
+        if (res.writableEnded) {
+          clearInterval(heartbeat);
+          return;
+        }
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          clearInterval(heartbeat);
+        }
+      }, 15_000);
+      heartbeat.unref();
+      const cleanup = () => {
+        clearInterval(heartbeat);
+        if (!res.writableEnded) res.end();
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      return;
+    }
+    res.setHeader('Allow', 'GET, POST, DELETE, OPTIONS');
     res.status(405).json({
-      error: 'Method Not Allowed. GeminiPro uses Streamable HTTP (POST JSON-RPC 2.0).',
+      error: 'Method Not Allowed. Send Accept: text/event-stream for GET SSE or use POST for JSON-RPC.',
     });
   };
 
@@ -1371,7 +1401,7 @@ async function startServer() {
       return;
     }
     applyMcpCorsHeaders(req, res);
-    res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, Mcp-Session-Id, Accept, ngrok-skip-browser-warning'
