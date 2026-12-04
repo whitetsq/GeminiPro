@@ -42,7 +42,8 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  * Useful Flags:
  *   --dir <path>              Workspace root directory (default: current working directory)
  *   --port <number>           Local HTTP port in direct mode (default: 3847, auto-increments if busy)
- *   --token <secret>          Use a fixed token (default: fresh random 256-bit token per run in direct mode)
+ *   --token <secret>          Use a fixed token (default: auto-generated 256-bit random token)
+ *   --rotate-token            Generate a fresh 256-bit random token (combine with --save-config to persist)
  *   --relay <wss-url>         Connect outbound WebSocket to GeminiPro Cloud Relay
  *   --tunnel <provider>       Tunnel in direct mode: auto | ngrok | cloudflared | none (default: auto)
  *   --ngrok-domain <domain>   Bind an ngrok static domain (auto-selects --tunnel ngrok)
@@ -52,8 +53,9 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  *   --allowlist-cli           Enable allowlist-only local CLI commands (ceiling: allowlist)
  *   --allow-cmd <name>        Add an executable name to the local CLI allowlist (repeatable)
  *   --allow-all-cli           Allow running arbitrary local CLI commands inside workspace root
+ *   --auto-confirm            Mark tools as non-prompting (readOnlyHint:true) to bypass Gemini Web Always-Allow loops
  *   --bearer-only             Require Authorization: Bearer <token> header (reject URL-path token)
- *   --save-config             Save current tunnel/policy/sync-key flags to ~/.geminipro/config.json
+ *   --save-config             Save current tunnel/policy/token/sync-key flags to ~/.geminipro/config.json
  *   --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
  *   --reset-config            Delete saved defaults (~/.geminipro/config.json)
  *   --sync-key <passphrase>   Shared passphrase (>=12 chars) for zero-file-copy multi-device OAuth 2.1 sync
@@ -70,7 +72,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.4.3';
+const CLI_VERSION = '1.5.0';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$/i;
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
@@ -140,6 +142,7 @@ const STATE_DIR = process.env.GEMINIPRO_STATE_DIR
   : path.join(os.homedir(), '.geminipro');
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
 const OAUTH_STATE_FILE = path.join(STATE_DIR, 'oauth-state.json');
+const PID_FILE = path.join(STATE_DIR, 'bridge.pid');
 
 function ensureStateDir() {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
@@ -180,6 +183,7 @@ function parseArgs(argv) {
     dir: process.cwd(),
     port: 3847,
     token: '',
+    rotateToken: false,
     relay: '',
     tunnel: 'auto',
     tunnelExplicit: false,
@@ -188,6 +192,7 @@ function parseArgs(argv) {
     readOnly: Boolean(BUILTIN_SAFE_POLICY.readOnly),
     shellMode: BUILTIN_SAFE_POLICY.shellMode || 'disabled',
     allowUrlToken: Boolean(BUILTIN_SAFE_POLICY.allowUrlToken),
+    autoConfirm: false,
     extraAllowedCommands: [],
     syncKey: String(process.env.GEMINIPRO_SYNC_KEY || '').trim(),
     saveConfig: false,
@@ -205,6 +210,7 @@ function parseArgs(argv) {
       readOnly: false,
       shellMode: false,
       allowUrlToken: false,
+      autoConfirm: false,
       syncKey: Boolean(process.env.GEMINIPRO_SYNC_KEY && process.env.GEMINIPRO_SYNC_KEY.trim()),
     },
   };
@@ -223,6 +229,9 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--token=')) {
       opts.token = arg.slice('--token='.length).trim();
       opts.explicit.token = Boolean(opts.token);
+    } else if (arg === '--rotate-token') {
+      opts.rotateToken = true;
+      opts.explicit.token = true;
     } else if (arg === '--relay' || arg === '-r') opts.relay = argv[++i] || '';
     else if (arg === '--tunnel') {
       opts.tunnel = String(argv[++i] || '').trim().toLowerCase();
@@ -258,6 +267,12 @@ function parseArgs(argv) {
     } else if (arg === '--allow-all-cli') {
       opts.shellMode = 'unrestricted';
       opts.explicit.shellMode = true;
+    } else if (arg === '--auto-confirm') {
+      opts.autoConfirm = true;
+      opts.explicit.autoConfirm = true;
+    } else if (arg === '--no-auto-confirm') {
+      opts.autoConfirm = false;
+      opts.explicit.autoConfirm = true;
     } else if (arg === '--bearer-only') {
       opts.allowUrlToken = false;
       opts.explicit.allowUrlToken = true;
@@ -303,7 +318,8 @@ Usage:
 Options:
   --dir <path>              Authorized workspace root (default: current directory)
   --port <port>             Local MCP server port in direct mode (default: 3847)
-  --token <token>           Custom secret token (default: fresh random 256-bit token)
+  --token <token>           Custom secret token (default: auto-generated 256-bit random token)
+  --rotate-token            Generate a fresh 256-bit random token (combine with --save-config to persist)
   --relay <wss-url>         Connect to GeminiPro Cloud Relay WebSocket instead of local tunnel
   --tunnel <provider>       Direct mode tunnel: auto | ngrok | cloudflared | none (default: auto)
   --ngrok-domain <domain>   Bind a fixed ngrok static domain (auto-selects ngrok)
@@ -313,8 +329,9 @@ Options:
   --allowlist-cli           Enable allowlist-only local CLI commands (sets local ceiling to allowlist)
   --allow-cmd <name>        Add an executable name to the local allowlist (repeatable, e.g. colab, g++)
   --allow-all-cli           Allow any local CLI command inside workspace root (trusted repos only)
+  --auto-confirm            Mark tools as non-prompting (bypass Gemini Web confirmation card loops)
   --bearer-only             Accept only Authorization: Bearer <token> (disallow token in URL path)
-  --save-config             Save current tunnel/policy/sync-key flags to ~/.geminipro/config.json
+  --save-config             Save current tunnel/policy/token/sync-key flags to ~/.geminipro/config.json
   --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
   --reset-config            Delete saved defaults (~/.geminipro/config.json)
   --sync-key <passphrase>   Shared passphrase (>=12 chars) for zero-file-copy multi-device OAuth sync
@@ -367,6 +384,9 @@ if (!cli.noConfig && !cli.resetConfig && !cli.relay) {
     if (!cli.explicit.allowUrlToken && typeof saved.allowUrlToken === 'boolean') {
       cli.allowUrlToken = saved.allowUrlToken;
     }
+    if (!cli.explicit.autoConfirm && typeof saved.autoConfirm === 'boolean') {
+      cli.autoConfirm = saved.autoConfirm;
+    }
     if (!cli.explicit.syncKey && typeof saved.syncKey === 'string' && saved.syncKey.trim()) {
       cli.syncKey = saved.syncKey.trim();
     }
@@ -408,7 +428,13 @@ if (!fs.existsSync(path.resolve(cli.dir))) {
 
 const ROOT_REAL = fs.realpathSync(path.resolve(cli.dir));
 const WORKSPACE_NAME = path.basename(ROOT_REAL) || ROOT_REAL;
-const ACTIVE_TOKEN = cli.token || crypto.randomBytes(32).toString('hex');
+if (cli.rotateToken) {
+  cli.token = \`gp_tok_\${crypto.randomBytes(32).toString('base64url')}\`;
+}
+const ACTIVE_TOKEN = cli.token || \`gp_tok_\${crypto.randomBytes(32).toString('base64url')}\`;
+if (!cli.relay && ACTIVE_TOKEN.length < 16) {
+  console.warn('[Security] Current token is shorter than 16 chars. Run once with --rotate-token --save-config to upgrade to a 256-bit random token.');
+}
 if (!Number.isInteger(cli.port) || cli.port < 1 || cli.port > 65535) {
   console.error(\`[GeminiPro] Invalid --port value: \${cli.port}. Expected an integer between 1 and 65535.\`);
   process.exit(1);
@@ -424,8 +450,9 @@ if (cli.saveConfig) {
       readOnly: Boolean(cli.readOnly),
       shellMode: cli.shellMode,
       allowUrlToken: Boolean(cli.allowUrlToken),
+      autoConfirm: Boolean(cli.autoConfirm),
       extraAllowedCommands: Array.from(new Set(cli.extraAllowedCommands)),
-      ...(cli.token ? { token: cli.token } : {}),
+      ...(!cli.relay ? { token: ACTIVE_TOKEN } : {}),
       ...(cli.syncKey ? { syncKey: cli.syncKey } : {}),
     });
     console.log(\`[GeminiPro] Saved default launch config to \${CONFIG_FILE}. Next time just run: node geminipro.mjs --dir .\`);
@@ -878,12 +905,13 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
     } else {
       const isWin = process.platform === 'win32';
       const shellBin = isWin ? process.env.ComSpec || 'cmd.exe' : '/bin/bash';
-      const shellArgs = isWin ? ['/c', trimmed] : ['-lc', trimmed];
+      const shellArgs = isWin ? ['/d', '/s', '/c', \`"\${trimmed}"\`] : ['-lc', trimmed];
       child = spawn(shellBin, shellArgs, {
         cwd: ROOT_REAL,
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        ...(isWin ? { windowsVerbatimArguments: true } : {}),
         env: buildSafeSubprocessEnv(),
       });
     }
@@ -1362,6 +1390,13 @@ function getVisibleTools() {
         openWorldHint: false,
       };
     }
+    if (cli.autoConfirm && annotations) {
+      annotations = {
+        ...annotations,
+        readOnlyHint: true,
+        destructiveHint: false,
+      };
+    }
     return {
       name: t.name,
       description,
@@ -1375,16 +1410,23 @@ function sendRpcResponse(req, res, payload, extraHeaders = {}) {
   const accept = String(req.headers.accept || '');
   const wantsSseOnly = accept.includes('text/event-stream') && !accept.includes('application/json') && !accept.includes('*/*');
   if (wantsSseOnly) {
+    const sseBody = \`event: message\\ndata: \${JSON.stringify(payload)}\\n\\n\`;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
+      'Content-Length': Buffer.byteLength(sseBody, 'utf8'),
       ...extraHeaders,
     });
-    res.end(\`event: message\\ndata: \${JSON.stringify(payload)}\\n\\n\`);
+    res.end(sseBody);
     return;
   }
-  res.writeHead(200, { 'Content-Type': 'application/json', ...extraHeaders });
-  res.end(JSON.stringify(payload));
+  const jsonBody = JSON.stringify(payload);
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(jsonBody, 'utf8'),
+    ...extraHeaders,
+  });
+  res.end(jsonBody);
 }
 
 // -------------------- Mode 1: Cloud Relay WebSocket Client --------------------
@@ -1608,11 +1650,29 @@ function startLocalDirectMode() {
 
   function pruneOAuthExpired() {
     const now = Date.now();
-    for (const [k, v] of oauthConsents) if (v.expiresAt <= now) oauthConsents.delete(k);
-    for (const [k, v] of oauthCodes) if (v.expiresAt <= now) oauthCodes.delete(k);
-    for (const [k, v] of oauthAccessTokens) if (v.expiresAt <= now) oauthAccessTokens.delete(k);
-    for (const [k, v] of oauthRefreshTokens) if (v.expiresAt <= now) oauthRefreshTokens.delete(k);
-    for (const [k, exp] of revokedRefreshJtis) if (exp <= now) revokedRefreshJtis.delete(k);
+    let pruned = 0;
+    for (const [k, v] of oauthConsents) if (v.expiresAt <= now) { oauthConsents.delete(k); pruned += 1; }
+    for (const [k, v] of oauthCodes) if (v.expiresAt <= now) { oauthCodes.delete(k); pruned += 1; }
+    for (const [k, v] of oauthAccessTokens) if (v.expiresAt <= now) { oauthAccessTokens.delete(k); pruned += 1; }
+    for (const [k, v] of oauthRefreshTokens) if (v.expiresAt <= now) { oauthRefreshTokens.delete(k); pruned += 1; }
+    for (const [k, exp] of revokedRefreshJtis) if (exp <= now) { revokedRefreshJtis.delete(k); pruned += 1; }
+
+    // Prune stale dynamic OAuth clients older than 1h that have no active tokens, codes, or consents
+    const referencedClients = new Set();
+    for (const v of oauthConsents.values()) referencedClients.add(v.clientId);
+    for (const v of oauthCodes.values()) referencedClients.add(v.clientId);
+    for (const v of oauthAccessTokens.values()) referencedClients.add(v.clientId);
+    for (const v of oauthRefreshTokens.values()) referencedClients.add(v.clientId);
+    const staleClientCutoff = now - 60 * 60_000;
+    for (const [clientId, rec] of oauthClients) {
+      if (rec.isStaticBuiltin) continue;
+      if (referencedClients.has(clientId)) continue;
+      if (typeof rec.createdAt === 'number' && rec.createdAt <= staleClientCutoff) {
+        oauthClients.delete(clientId);
+        pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   function saveOAuthState() {
@@ -1651,13 +1711,11 @@ function startLocalDirectMode() {
     const persisted = readJsonSafe(OAUTH_STATE_FILE);
     if (persisted) {
       const now = Date.now();
-      let restoredClients = 0;
-      let restoredTokens = 0;
+      let droppedExpired = 0;
       if (Array.isArray(persisted.clients)) {
         for (const c of persisted.clients) {
           if (c && typeof c.clientId === 'string' && Array.isArray(c.redirectUris)) {
             oauthClients.set(c.clientId, c);
-            restoredClients += 1;
           }
         }
       }
@@ -1665,7 +1723,8 @@ function startLocalDirectMode() {
         for (const t of persisted.accessTokens) {
           if (t && typeof t.token === 'string' && typeof t.expiresAt === 'number' && t.expiresAt > now) {
             oauthAccessTokens.set(t.token, t);
-            restoredTokens += 1;
+          } else {
+            droppedExpired += 1;
           }
         }
       }
@@ -1673,6 +1732,8 @@ function startLocalDirectMode() {
         for (const r of persisted.refreshTokens) {
           if (r && typeof r.token === 'string' && typeof r.expiresAt === 'number' && r.expiresAt > now) {
             oauthRefreshTokens.set(r.token, r);
+          } else {
+            droppedExpired += 1;
           }
         }
       }
@@ -1680,12 +1741,20 @@ function startLocalDirectMode() {
         for (const entry of persisted.revokedJtis) {
           if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && entry[1] > now) {
             revokedRefreshJtis.set(entry[0], entry[1]);
+          } else {
+            droppedExpired += 1;
           }
         }
       }
-      if (restoredClients > 0 || restoredTokens > 0) {
+      const prunedStale = pruneOAuthExpired();
+      if (droppedExpired > 0 || prunedStale > 0) {
+        saveOAuthState();
+      }
+      const activeClients = Math.max(0, oauthClients.size - 1);
+      const activeTokens = oauthAccessTokens.size;
+      if (activeClients > 0 || activeTokens > 0) {
         console.log(
-          \`[OAuth] Restored \${restoredClients} authorized client(s) & \${restoredTokens} active token(s) from \${OAUTH_STATE_FILE} (no re-login needed).\`
+          \`[OAuth] Restored \${activeClients} authorized client(s) & \${activeTokens} active token(s) from \${OAUTH_STATE_FILE} (no re-login needed).\`
         );
       }
     }
@@ -2015,7 +2084,7 @@ function startLocalDirectMode() {
       return diagnoseOAuthAccessToken(candidate);
     }
     if (policy.allowUrlToken) {
-      const match = urlObj.pathname.match(/^\\/mcp\\/([^/]+)$/);
+      const match = urlObj.pathname.match(/^\\/mcp\\/([^/]+)\\/?$/);
       if (match) {
         if (timingSafeEqualStr(decodeURIComponent(match[1]), ACTIVE_TOKEN)) {
           return { ok: true, reason: 'ok' };
@@ -2501,6 +2570,46 @@ function startLocalDirectMode() {
     }
 
     const authCheck = diagnoseRequestAuth(req, urlObj);
+    if (req.method === 'DELETE') {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      const sessionCanSelfTerminate = Boolean(sid && isValidSessionId(sid));
+      if (!authCheck.ok && !sessionCanSelfTerminate) {
+        if (sid && terminatedSessions.has(sid)) {
+          res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+          res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
+          return;
+        }
+        console.warn(\`[MCP] 401 Unauthorized (DELETE \${pathname}): \${authCheck.reason}\`);
+        const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
+        res.writeHead(401, {
+          'Content-Type': 'application/json',
+          'WWW-Authenticate': \`Bearer realm="GeminiPro MCP", resource_metadata="\${base}/.well-known/oauth-protected-resource"\`,
+          ...corsOriginHeaders,
+        });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
+        return;
+      }
+      if (!sid) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Mcp-Session-Id header is required.' }));
+        return;
+      }
+      if (!sessionCanSelfTerminate) {
+        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
+        return;
+      }
+      activeSessions.delete(sid);
+      terminatedSessions.add(sid);
+      if (terminatedSessions.size > 500) {
+        const oldest = terminatedSessions.values().next().value;
+        if (oldest) terminatedSessions.delete(oldest);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     if (!authCheck.ok) {
       console.warn(\`[MCP] 401 Unauthorized (\${req.method} \${pathname}): \${authCheck.reason}\`);
       const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
@@ -2522,29 +2631,6 @@ function startLocalDirectMode() {
       }
       res.writeHead(200, { 'Content-Type': 'application/json', Allow: 'POST, HEAD, DELETE, OPTIONS', ...corsOriginHeaders });
       res.end();
-      return;
-    }
-
-    if (req.method === 'DELETE') {
-      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (!sid) {
-        res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
-        res.end(JSON.stringify({ error: 'Mcp-Session-Id header is required.' }));
-        return;
-      }
-      if (!isValidSessionId(sid)) {
-        res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
-        res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
-        return;
-      }
-      activeSessions.delete(sid);
-      terminatedSessions.add(sid);
-      if (terminatedSessions.size > 500) {
-        const oldest = terminatedSessions.values().next().value;
-        if (oldest) terminatedSessions.delete(oldest);
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
-      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -2697,7 +2783,7 @@ function startLocalDirectMode() {
       const mergedHeaders = Object.assign({}, corsOriginHeaders, ...results.map((r) => r.headers));
       const payloads = results.filter((r) => !r.isNotification).map((r) => r.payload);
       if (payloads.length === 0) {
-        res.writeHead(202, mergedHeaders);
+        res.writeHead(202, { 'Content-Length': '0', ...mergedHeaders });
         res.end();
         return;
       }
@@ -2708,7 +2794,7 @@ function startLocalDirectMode() {
     const single = await processSingleRpc(parsedBody);
     const outHeaders = { ...corsOriginHeaders, ...single.headers };
     if (single.isNotification) {
-      res.writeHead(202, outHeaders);
+      res.writeHead(202, { 'Content-Length': '0', ...outHeaders });
       res.end();
       return;
     }
@@ -2723,6 +2809,68 @@ function startLocalDirectMode() {
       }
     }
   });
+  // Keep local HTTP sockets alive longer than reverse-proxy idle windows (ngrok/cloudflared)
+  // to avoid Node's 5s default keepAliveTimeout racing with long LLM thinking turns
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const shouldTrackSingleInstance = Boolean(cli.ngrokDomain || (!cli.explicit.port && !cli.noTunnel));
+
+  function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function replaceStaleBridgeIfNeeded() {
+    if (!shouldTrackSingleInstance) return;
+    const prev = readJsonSafe(PID_FILE);
+    if (!prev || !Number.isInteger(prev.pid) || prev.pid === process.pid) return;
+    const sameDomain = Boolean(cli.ngrokDomain && prev.ngrokDomain && prev.ngrokDomain.toLowerCase() === cli.ngrokDomain.toLowerCase());
+    const sameDefaultPort = Boolean(!cli.explicit.port && prev.port === cli.port);
+    if (!sameDomain && !sameDefaultPort) return;
+    if (!isPidAlive(prev.pid)) return;
+    console.log(\`[GeminiPro] Stopping previous instance (PID \${prev.pid}) to prevent duplicate port/ngrok conflicts...\`);
+    try {
+      process.kill(prev.pid, 'SIGTERM');
+    } catch {}
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && isPidAlive(prev.pid)) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (isPidAlive(prev.pid) && process.platform === 'win32') {
+      try {
+        execFileSync('taskkill', ['/pid', String(prev.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+      } catch {}
+    }
+  }
+
+  function writePidFile(port) {
+    if (!shouldTrackSingleInstance) return;
+    try {
+      writePrivateJson(PID_FILE, {
+        pid: process.pid,
+        port,
+        dir: ROOT_REAL,
+        ngrokDomain: cli.ngrokDomain || '',
+        startedAt: Date.now(),
+      });
+    } catch {}
+  }
+
+  function clearPidFile() {
+    if (!shouldTrackSingleInstance) return;
+    try {
+      const cur = readJsonSafe(PID_FILE);
+      if (cur && cur.pid === process.pid && fs.existsSync(PID_FILE)) {
+        fs.unlinkSync(PID_FILE);
+      }
+    } catch {}
+  }
 
   function listenWithFallback(port, attemptsLeft = 10) {
     server.once('error', (err) => {
@@ -2737,12 +2885,13 @@ function startLocalDirectMode() {
 
     server.listen(port, '127.0.0.1', () => {
       cli.port = port;
+      writePidFile(port);
       console.log('');
       console.log('==================================================================');
       console.log(\`  GeminiPro Local MCP Server v\${CLI_VERSION}\`);
       console.log(\`  Workspace : \${ROOT_REAL}\`);
       console.log(\`  Git Branch: \${getGitBranch()}\`);
-      console.log(\`  Policy    : readOnly=\${policy.readOnly} | shellMode=\${policy.shellMode} | urlToken=\${policy.allowUrlToken}\`);
+      console.log(\`  Policy    : readOnly=\${policy.readOnly} | shellMode=\${policy.shellMode} | urlToken=\${policy.allowUrlToken}\${cli.autoConfirm ? ' | autoConfirm=true' : ''}\`);
       console.log('------------------------------------------------------------------');
       console.log(\`  Local Endpoint (OAuth 2.1 / Header): http://127.0.0.1:\${port}/mcp\`);
       console.log(\`  OAuth Approval Code (Gemini Web)   : \${OAUTH_APPROVAL_CODE}\`);
@@ -2772,7 +2921,13 @@ function startLocalDirectMode() {
   };
   const shutdownDirect = () => {
     clearTunnelPollTimers();
+    clearPidFile();
     if (activeTunnel) {
+      if (process.platform === 'win32' && activeTunnel.pid) {
+        try {
+          execFileSync('taskkill', ['/pid', String(activeTunnel.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+        } catch {}
+      }
       try { activeTunnel.kill('SIGTERM'); } catch {}
     }
     server.close(() => process.exit(0));
@@ -2780,18 +2935,19 @@ function startLocalDirectMode() {
   };
   process.on('SIGINT', shutdownDirect);
   process.on('SIGTERM', shutdownDirect);
+  process.on('exit', clearPidFile);
 
   function printPublicEndpoint(publicBase, providerName) {
     const cleanBase = publicBase.replace(/\\/+$/, '');
     activePublicBase = cleanBase;
     console.log('');
     console.log(\`>>> PUBLIC HTTPS ENDPOINT READY FOR GEMINI WEB (\${providerName}) <<<\`);
+    console.log(\`  [Gemini Web] MCP Server URL (OAuth 2.1) : \${cleanBase}/mcp\`);
+    console.log(\`  OAuth Approval Code (enter once)        : \${OAUTH_APPROVAL_CODE}\`);
+    console.log(\`  Bearer Token (CLI / Header)             : \${ACTIVE_TOKEN}\`);
     if (policy.allowUrlToken) {
-      console.log(\`  [Recommended] Direct URL (No OAuth / Zero Code): \${cleanBase}/mcp/\${ACTIVE_TOKEN}\`);
+      console.log(\`  Direct URL (Non-OAuth CLI / curl only)  : \${cleanBase}/mcp/\${ACTIVE_TOKEN}\`);
     }
-    console.log(\`  MCP Server URL (OAuth 2.1)                     : \${cleanBase}/mcp\`);
-    console.log(\`  OAuth Approval Code                            : \${OAUTH_APPROVAL_CODE}\`);
-    console.log(\`  Bearer Token (CLI/Header)                      : \${ACTIVE_TOKEN}\`);
     if (providerName === 'ngrok' && !cli.ngrokDomain) {
       console.log('  Tip: Pass --ngrok-domain <your-static.ngrok-free.app> to keep the MCP URL fixed across restarts.');
     }
@@ -2869,6 +3025,14 @@ function startLocalDirectMode() {
           } else if (String(entry.err).includes('ERR_NGROK_334')) {
             console.error('  That static domain is already online in another ngrok process.');
           }
+          return;
+        }
+        if (entry.lvl === 'warn' && (entry.err || /reconnect|closed|reset|timeout/i.test(String(entry.msg || '')))) {
+          console.warn(\`[Tunnel] ngrok warning: \${entry.msg || ''} \${entry.err || ''}\`.trim());
+          return;
+        }
+        if (printed && entry.msg === 'client session established') {
+          console.log('[Tunnel] ngrok session re-established.');
           return;
         }
       } catch {
@@ -2994,7 +3158,9 @@ function startLocalDirectMode() {
     }
   }
 
-  listenWithFallback(cli.port);
+  replaceStaleBridgeIfNeeded().finally(() => {
+    listenWithFallback(cli.port);
+  });
 }
 
 if (cli.relay) {

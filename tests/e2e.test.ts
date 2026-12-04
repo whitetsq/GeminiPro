@@ -411,13 +411,15 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.4.3), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.5.0), --help, rejects invalid --port, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.4\.3/);
+    assert.match(versionOut, /geminipro v1\.5\.0/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
     assert.match(helpOut, /--allowlist-cli/);
+    assert.match(helpOut, /--auto-confirm/);
+    assert.match(helpOut, /--rotate-token/);
     assert.match(helpOut, /--tunnel/);
     assert.match(helpOut, /--ngrok-domain/);
     assert.match(helpOut, /--sync-key/);
@@ -551,24 +553,31 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     const tooBig = await mcpCall(Array.from({ length: 26 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' })));
     assert.equal(tooBig.status, 400);
 
-    // DELETE without Mcp-Session-Id -> 400
+    // DELETE without Authorization and without valid Mcp-Session-Id -> 401
+    const delUnauth = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': 'unknown-session-id' },
+    });
+    assert.equal(delUnauth.status, 401);
+
+    // DELETE without Mcp-Session-Id (authenticated) -> 400
     const delMissing = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${fixedToken}` },
     });
     assert.equal(delMissing.status, 400);
 
-    // DELETE valid session -> 200
+    // DELETE valid session WITHOUT Authorization header (Gemini Web session teardown pattern) -> 200 (no spurious 401!)
     const delRes = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${fixedToken}`, 'Mcp-Session-Id': sid },
+      headers: { 'Mcp-Session-Id': sid },
     });
     assert.equal(delRes.status, 200);
 
-    // Repeat DELETE -> 404
+    // Repeat DELETE -> 404 (not 401!)
     const delAgain = await fetch(`http://127.0.0.1:${directPort}/mcp`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${fixedToken}`, 'Mcp-Session-Id': sid },
+      headers: { 'Mcp-Session-Id': sid },
     });
     assert.equal(delAgain.status, 404);
 
@@ -1223,6 +1232,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         'g++',
         '--allow-cmd',
         'colab',
+        '--auto-confirm',
         '--save-config',
       ],
       {
@@ -1318,9 +1328,11 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await waitForHttpOk(`http://127.0.0.1:${port2}/health`);
       const base2 = `http://127.0.0.1:${port2}`;
 
-      // Saved --token works via URL path + HEAD /mcp/<token> returns 200 OK (zero-OAuth direct mode)
+      // Saved --token works via URL path (with and without trailing slash) + HEAD /mcp/<token> returns 200 OK
       const headOk = await fetch(`${base2}/mcp/${encodeURIComponent(token1)}`, { method: 'HEAD' });
       assert.equal(headOk.status, 200);
+      const headSlashOk = await fetch(`${base2}/mcp/${encodeURIComponent(token1)}/`, { method: 'HEAD' });
+      assert.equal(headSlashOk.status, 200);
       const headNoAuth = await fetch(`${base2}/mcp`, { method: 'HEAD' });
       assert.equal(headNoAuth.status, 401);
 
@@ -1331,10 +1343,19 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' }),
       });
       assert.equal(pingRes.status, 200);
-      const toolsBody2 = (await pingRes.json()) as { result: { tools: Array<{ name: string; description: string }> } };
+      const toolsBody2 = (await pingRes.json()) as {
+        result: {
+          tools: Array<{ name: string; description: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }>;
+        };
+      };
       const runCmd2 = toolsBody2.result.tools.find((t) => t.name === 'run_command');
+      const writeFile2 = toolsBody2.result.tools.find((t) => t.name === 'write_file');
       assert.ok(runCmd2, 'Saved --allowlist-cli config should be reloaded automatically');
       assert.match(runCmd2.description, /colab/);
+      assert.equal(runCmd2.annotations?.readOnlyHint, true);
+      assert.equal(runCmd2.annotations?.destructiveHint, false);
+      assert.equal(writeFile2?.annotations?.readOnlyHint, true);
+      assert.equal(writeFile2?.annotations?.destructiveHint, false);
 
       // Saved refresh token rotates cleanly after restart!
       const refRes = await fetch(`${base2}/oauth/token`, {
@@ -1351,6 +1372,49 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       savedAccessToken = refData.access_token;
     } finally {
       await stopChild(proc2);
+    }
+
+    // Inject an old orphan client into oauth-state.json and verify startup prunes it + --rotate-token persists a 256-bit gp_tok_ secret
+    const oauthFile = path.join(stateDir, 'oauth-state.json');
+    const oauthState = JSON.parse(fs.readFileSync(oauthFile, 'utf8')) as {
+      clients: Array<{ clientId: string; clientName: string; redirectUris: string[]; createdAt: number }>;
+    };
+    oauthState.clients.push({
+      clientId: 'gp_cli_stale_orphan_test',
+      clientName: 'Stale Google',
+      redirectUris: ['https://gemini.google.com/oauth/callback'],
+      createdAt: Date.now() - 3 * 60 * 60_000,
+    });
+    fs.writeFileSync(oauthFile, JSON.stringify(oauthState, null, 2), 'utf8');
+
+    const portRotate = await getFreePort();
+    const procRotate = spawn(
+      process.execPath,
+      [cliPath, '--dir', workspaceDir, '--port', String(portRotate), '--rotate-token', '--save-config'],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: stateDir },
+      }
+    );
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${portRotate}/health`);
+      const cfg = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8')) as { token?: string };
+      assert.ok(cfg.token && cfg.token.startsWith('gp_tok_') && cfg.token.length >= 48);
+      assert.notEqual(cfg.token, token1);
+      const rotatedHead = await fetch(`http://127.0.0.1:${portRotate}/mcp/${encodeURIComponent(cfg.token)}`, {
+        method: 'HEAD',
+      });
+      assert.equal(rotatedHead.status, 200);
+      const cleanedOAuth = JSON.parse(fs.readFileSync(oauthFile, 'utf8')) as {
+        clients: Array<{ clientId: string }>;
+      };
+      assert.equal(
+        cleanedOAuth.clients.some((c) => c.clientId === 'gp_cli_stale_orphan_test'),
+        false,
+        'Stale orphan OAuth client should be pruned automatically on startup'
+      );
+    } finally {
+      await stopChild(procRotate);
     }
 
     // Restart with --reset-oauth and explicit --no-bash override: old tokens are revoked and run_command is disabled
@@ -1769,7 +1833,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.4.3, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.5.0, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -1778,7 +1842,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.4.3');
+    assert.equal(health.version, '1.5.0');
 
     // Relay OPTIONS preflight includes ngrok-skip-browser-warning
     const optRes = await fetch(`${base}/mcp`, {

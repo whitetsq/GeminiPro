@@ -875,7 +875,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.4.3',
+      version: '1.5.0',
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
     });
@@ -1323,17 +1323,18 @@ async function startServer() {
     }
     applyMcpCorsHeaders(req, res);
     const pathToken = typeof req.params.token === 'string' ? req.params.token : undefined;
-    if (!verifyMcpRequestToken(req, pathToken)) {
+    const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+    const sessionCanSelfTerminate = Boolean(sid && store.mcpSessions.has(sid));
+    if (!verifyMcpRequestToken(req, pathToken) && !sessionCanSelfTerminate) {
       res.setHeader('WWW-Authenticate', oauthProvider.getWwwAuthenticateHeader(resolvePublicBaseUrl(req)));
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-    const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
     if (!sid) {
       res.status(400).json({ error: 'Mcp-Session-Id header is required to terminate a session.' });
       return;
     }
-    if (!store.mcpSessions.has(sid)) {
+    if (!sessionCanSelfTerminate) {
       res.status(404).json({ error: 'Session not found or already terminated.' });
       return;
     }
