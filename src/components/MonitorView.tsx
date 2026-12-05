@@ -38,10 +38,10 @@ function matchesFilter(log: InvocationLog, filter: LogFilter): boolean {
   if (filter === 'errors') return log.status === 'error' || log.status === 'blocked';
   const tool = log.toolName || '';
   if (filter === 'files') {
-    return ['repo_overview', 'list_files', 'read_file', 'search_code', 'manage_plan'].includes(tool);
+    return ['repo_overview', 'list_files', 'read_file', 'search_code', 'read_plan', 'manage_plan'].includes(tool);
   }
   if (filter === 'patch') {
-    return tool === 'write_file' || tool === 'apply_patch' || Boolean(log.diff);
+    return tool === 'write_file' || tool === 'apply_patch' || tool === 'update_plan' || Boolean(log.diff);
   }
   if (filter === 'git') {
     return tool === 'git_status' || tool === 'git_diff';

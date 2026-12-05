@@ -54,7 +54,7 @@ export function ConnectView({
           ? ' --read-only --no-bash'
           : '';
 
-  const bearerFlag = authStyle === 'header' ? ' --bearer-only' : '';
+  const urlTokenFlag = authStyle === 'url' ? ' --allow-url-token' : '';
   const cleanNgrokDomain = ngrokDomain
     .trim()
     .replace(/^https?:\/\//i, '')
@@ -74,7 +74,7 @@ export function ConnectView({
 
   const startCommand =
     mode === 'local-direct'
-      ? `node geminipro.mjs --dir .${tunnelFlags}${syncKeyFlag}${profileFlags}${bearerFlag}${saveConfigFlag}`
+      ? `node geminipro.mjs --dir .${tunnelFlags}${syncKeyFlag}${profileFlags}${urlTokenFlag}${saveConfigFlag}`
       : `node geminipro.mjs --relay "${state.wsAgentUrl}" --token "${state.token}" --dir .${profileFlags}`;
 
   const handleCopy = (id: string, label: string, text: string) => {
@@ -435,7 +435,7 @@ export function ConnectView({
                   <div className="text-[#94A3B8]">
                     {effectiveAuthStyle === 'header'
                       ? '在网页版 Gemini 直接填入下方干净的 MCP 网址（无需展开「其他设置」），点「下一步」后在授权页输入终端打印的 OAuth Approval Code：'
-                      : '仅适用于不支持 OAuth 的旧客户端（需去掉启动参数中的 --bearer-only）：'}
+                      : '仅适用于不支持 OAuth 的旧客户端（默认关闭 URL 令牌，已自动附加 --allow-url-token）：'}
                   </div>
                   {effectiveAuthStyle === 'header' ? (
                     <div className="font-mono space-y-1.5 text-[#E6EDF3]">
@@ -521,7 +521,7 @@ export function ConnectView({
           </div>
 
           <div className="pt-4 border-t border-[#1F2937] flex flex-wrap items-center justify-between gap-3 text-xs text-[#94A3B8]">
-            <span>协议版本 2025-03-26 · 10 个核心文件/补丁/Git/CLI 工具</span>
+            <span>协议版本 2025-03-26 · 11 个核心文件/补丁/Git/CLI 工具</span>
             <a
               href="https://modelcontextprotocol.io/specification/2025-03-26/basic/transports"
               target="_blank"
@@ -543,8 +543,8 @@ export function ConnectView({
             </div>
             <ul className="space-y-3 text-xs text-[#CBD5E1] leading-5">
               <li>
-                <span className="text-white font-medium">1. 优先用 Header 令牌：</span>
-                如果网页版 Gemini 的「其他设置」支持填写 Bearer 令牌，请使用「Header 令牌」模式（启动加 <code className="text-[#93C5FD]">--bearer-only</code>），避免令牌出现在 URL 或代理日志中。
+                <span className="text-white font-medium">1. 默认仅 OAuth 2.1 / Header 鉴权：</span>
+                默认拒绝 URL 路径令牌，避免令牌出现在浏览器历史或代理日志中；仅兼容旧客户端时显式传入 <code className="text-[#93C5FD]">--allow-url-token</code>。
               </li>
               <li>
                 <span className="text-white font-medium">2. 用完即关，令牌即废：</span>

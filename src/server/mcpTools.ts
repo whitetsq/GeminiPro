@@ -41,7 +41,7 @@ export const DEFAULT_DENIED_PATHS = [
 export const DEFAULT_SECURITY_POLICY: SecurityPolicy = {
   readOnly: false,
   shellMode: 'disabled',
-  allowUrlToken: true,
+  allowUrlToken: false,
   allowedCommands: [...DEFAULT_ALLOWED_COMMANDS],
   deniedPaths: [...DEFAULT_DENIED_PATHS],
   maxCommandTimeoutMs: 60_000,
@@ -180,7 +180,7 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     annotations: {
       title: 'Write Workspace File',
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: false,
     },
@@ -312,9 +312,9 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     annotations: {
       title: 'Run Local CLI Command',
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
-      openWorldHint: false,
+      openWorldHint: true,
     },
     inputSchema: {
       type: 'object',
@@ -333,13 +333,32 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
     sampleArgs: { command: 'pytest -q' },
   },
   {
-    name: 'manage_plan',
+    name: 'read_plan',
+    category: 'plan',
+    access: 'read',
+    description:
+      'Read .geminipro/plan.md to inspect task checklists and handoff notes across long web Gemini sessions.',
+    annotations: {
+      title: 'Read Workspace Plan',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    sampleArgs: {},
+  },
+  {
+    name: 'update_plan',
     category: 'plan',
     access: 'write',
     description:
-      'Read or update .geminipro/plan.md to persist task checklists and handoff notes across long web Gemini sessions.',
+      'Write or append to .geminipro/plan.md to persist task checklists and handoff notes across long web Gemini sessions.',
     annotations: {
-      title: 'Manage Workspace Plan',
+      title: 'Update Workspace Plan',
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -350,25 +369,26 @@ export const MCP_TOOL_SPECS: McpToolSpec[] = [
       properties: {
         action: {
           type: 'string',
-          enum: ['read', 'write', 'append'],
-          description: 'Operation to perform on .geminipro/plan.md.',
+          enum: ['write', 'append'],
+          description: 'Whether to overwrite ("write") or append ("append") to .geminipro/plan.md.',
         },
         content: {
           type: 'string',
-          description: 'Markdown content when action is write or append.',
+          description: 'Markdown content to write or append.',
         },
       },
-      required: ['action'],
+      required: ['action', 'content'],
     },
     sampleArgs: {
-      action: 'read',
+      action: 'append',
+      content: '- [x] Verified MCP bridge connectivity',
     },
   },
 ];
 
 export function getActiveMcpTools(policy: SecurityPolicy) {
   return MCP_TOOL_SPECS.filter((tool) => {
-    if (policy.readOnly && tool.access === 'write' && tool.name !== 'manage_plan') {
+    if (policy.readOnly && tool.access === 'write') {
       return false;
     }
     if (policy.shellMode === 'disabled' && tool.access === 'cli') {
@@ -377,23 +397,13 @@ export function getActiveMcpTools(policy: SecurityPolicy) {
     return true;
   }).map((tool) => {
     let description = tool.description;
-    let annotations = { ...tool.annotations };
+    const annotations = { ...tool.annotations };
     if (tool.name === 'run_command') {
       if (policy.shellMode === 'allowlist') {
         description += ` Allowed executables: ${policy.allowedCommands.join(', ')}.`;
       } else if (policy.shellMode === 'unrestricted') {
         description += ' Unrestricted local CLI mode is active inside the workspace root.';
       }
-    }
-    if (tool.name === 'manage_plan' && policy.readOnly) {
-      description = 'Read .geminipro/plan.md (workspace is currently in read-only mode).';
-      annotations = {
-        title: 'Read Workspace Plan',
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      };
     }
     return {
       name: tool.name,
@@ -409,15 +419,12 @@ export function isToolBlockedByPolicy(
   args: Record<string, unknown> | undefined,
   policy: SecurityPolicy
 ): string | null {
-  const spec = MCP_TOOL_SPECS.find((t) => t.name === toolName);
-  if (!spec) return null;
-
   if (policy.readOnly) {
-    if (toolName === 'write_file' || toolName === 'apply_patch') {
+    if (toolName === 'write_file' || toolName === 'apply_patch' || toolName === 'update_plan') {
       return 'Workspace is currently in Read-Only mode. Disable Read-Only in GeminiPro Policy to allow edits.';
     }
     if (toolName === 'manage_plan' && args?.action && args.action !== 'read') {
-      return 'Workspace is in Read-Only mode. Only action="read" is allowed for manage_plan.';
+      return 'Workspace is in Read-Only mode. Only read_plan (or manage_plan action="read") is allowed.';
     }
   }
 

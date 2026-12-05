@@ -34,7 +34,7 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  *      cloudflared or ngrok to print a ready-to-paste https://.../mcp URL.
  *
  *      With ngrok free static domain (URL stays fixed across restarts):
- *        node geminipro.mjs --dir . --tunnel ngrok --ngrok-domain your-name.ngrok-free.app --bearer-only
+ *        node geminipro.mjs --dir . --tunnel ngrok --ngrok-domain your-name.ngrok-free.app
  *
  *   2) Cloud Relay Mode (zero local tunnel required when GeminiPro server is deployed publicly):
  *        node geminipro.mjs --relay ${options.defaultRelayUrl} --token <TOKEN> --dir .
@@ -53,8 +53,12 @@ export function generateLocalCliScript(options: CliGeneratorOptions): string {
  *   --allowlist-cli           Enable allowlist-only local CLI commands (ceiling: allowlist)
  *   --allow-cmd <name>        Add an executable name to the local CLI allowlist (repeatable)
  *   --allow-all-cli           Allow running arbitrary local CLI commands inside workspace root
- *   --auto-confirm            Mark tools as non-prompting (readOnlyHint:true) to bypass Gemini Web Always-Allow loops
- *   --bearer-only             Require Authorization: Bearer <token> header (reject URL-path token)
+ *   --bearer-only             Require Authorization: Bearer / OAuth 2.1 only (default since v1.5.2)
+ *   --allow-url-token         Opt-in legacy compatibility: accept token in /mcp/<token> URL path
+ *   --stateless               Disable Mcp-Session-Id tracking (stateless Streamable HTTP experiment mode)
+ *   --stateful                Re-enable Mcp-Session-Id session tracking (default)
+ *   --debug-mcp               Print redacted MCP protocol trace logs (or set GEMINIPRO_DEBUG_MCP=1)
+ *   --auto-confirm            [Temporary compatibility workaround] Suppress write/CLI confirmation hints for Gemini Web preview
  *   --save-config             Save current tunnel/policy/token/sync-key flags to ~/.geminipro/config.json
  *   --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
  *   --reset-config            Delete saved defaults (~/.geminipro/config.json)
@@ -72,7 +76,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const CLI_VERSION = '1.5.1';
+const CLI_VERSION = '1.5.2';
 const WIN_CMD_SHIMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'tsc', 'corepack']);
 const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$/i;
 const SHELL_RANK = { disabled: 0, allowlist: 1, unrestricted: 2 };
@@ -193,6 +197,8 @@ function parseArgs(argv) {
     shellMode: BUILTIN_SAFE_POLICY.shellMode || 'disabled',
     allowUrlToken: Boolean(BUILTIN_SAFE_POLICY.allowUrlToken),
     autoConfirm: false,
+    stateless: false,
+    debugMcp: process.env.GEMINIPRO_DEBUG_MCP === '1',
     extraAllowedCommands: [],
     syncKey: String(process.env.GEMINIPRO_SYNC_KEY || '').trim(),
     saveConfig: false,
@@ -211,6 +217,8 @@ function parseArgs(argv) {
       shellMode: false,
       allowUrlToken: false,
       autoConfirm: false,
+      stateless: false,
+      debugMcp: process.env.GEMINIPRO_DEBUG_MCP === '1',
       syncKey: Boolean(process.env.GEMINIPRO_SYNC_KEY && process.env.GEMINIPRO_SYNC_KEY.trim()),
     },
   };
@@ -276,6 +284,21 @@ function parseArgs(argv) {
     } else if (arg === '--bearer-only') {
       opts.allowUrlToken = false;
       opts.explicit.allowUrlToken = true;
+    } else if (arg === '--allow-url-token') {
+      opts.allowUrlToken = true;
+      opts.explicit.allowUrlToken = true;
+    } else if (arg === '--stateless') {
+      opts.stateless = true;
+      opts.explicit.stateless = true;
+    } else if (arg === '--stateful') {
+      opts.stateless = false;
+      opts.explicit.stateless = true;
+    } else if (arg === '--debug-mcp') {
+      opts.debugMcp = true;
+      opts.explicit.debugMcp = true;
+    } else if (arg === '--no-debug-mcp') {
+      opts.debugMcp = false;
+      opts.explicit.debugMcp = true;
     } else if (arg === '--sync-key') {
       opts.syncKey = String(argv[++i] || '').trim();
       opts.explicit.syncKey = true;
@@ -329,8 +352,12 @@ Options:
   --allowlist-cli           Enable allowlist-only local CLI commands (sets local ceiling to allowlist)
   --allow-cmd <name>        Add an executable name to the local allowlist (repeatable, e.g. colab, g++)
   --allow-all-cli           Allow any local CLI command inside workspace root (trusted repos only)
-  --auto-confirm            Mark tools as non-prompting (bypass Gemini Web confirmation card loops)
-  --bearer-only             Accept only Authorization: Bearer <token> (disallow token in URL path)
+  --bearer-only             Require OAuth 2.1 / Authorization: Bearer header only (default)
+  --allow-url-token         Opt-in legacy compatibility: allow token in /mcp/<token> URL path
+  --stateless               Disable Mcp-Session-Id tracking (stateless Streamable HTTP mode)
+  --stateful                Re-enable Mcp-Session-Id session tracking (default)
+  --debug-mcp               Print redacted MCP protocol trace logs (or GEMINIPRO_DEBUG_MCP=1)
+  --auto-confirm            [Temporary compatibility workaround] Suppress write/CLI risk hints for Gemini Web preview
   --save-config             Save current tunnel/policy/token/sync-key flags to ~/.geminipro/config.json
   --no-config               Ignore saved defaults from ~/.geminipro/config.json for this run
   --reset-config            Delete saved defaults (~/.geminipro/config.json)
@@ -386,6 +413,12 @@ if (!cli.noConfig && !cli.resetConfig && !cli.relay) {
     }
     if (!cli.explicit.autoConfirm && typeof saved.autoConfirm === 'boolean') {
       cli.autoConfirm = saved.autoConfirm;
+    }
+    if (!cli.explicit.stateless && typeof saved.stateless === 'boolean') {
+      cli.stateless = saved.stateless;
+    }
+    if (!cli.explicit.debugMcp && typeof saved.debugMcp === 'boolean') {
+      cli.debugMcp = saved.debugMcp;
     }
     if (!cli.explicit.syncKey && typeof saved.syncKey === 'string' && saved.syncKey.trim()) {
       cli.syncKey = saved.syncKey.trim();
@@ -451,6 +484,8 @@ if (cli.saveConfig) {
       shellMode: cli.shellMode,
       allowUrlToken: Boolean(cli.allowUrlToken),
       autoConfirm: Boolean(cli.autoConfirm),
+      stateless: Boolean(cli.stateless),
+      debugMcp: Boolean(cli.debugMcp),
       extraAllowedCommands: Array.from(new Set(cli.extraAllowedCommands)),
       ...(!cli.relay ? { token: ACTIVE_TOKEN } : {}),
       ...(cli.syncKey ? { syncKey: cli.syncKey } : {}),
@@ -998,11 +1033,11 @@ function runCommandSafe(commandStr, requestedTimeoutMs) {
 
 // -------------------- MCP Tool Executor --------------------
 async function executeTool(toolName, args = {}) {
-  if (policy.readOnly && (toolName === 'write_file' || toolName === 'apply_patch')) {
+  if (policy.readOnly && (toolName === 'write_file' || toolName === 'apply_patch' || toolName === 'update_plan')) {
     throw new Error('Workspace is in Read-Only mode.');
   }
   if (policy.readOnly && toolName === 'manage_plan' && args.action && args.action !== 'read') {
-    throw new Error('Workspace is in Read-Only mode. Only manage_plan read is allowed.');
+    throw new Error('Workspace is in Read-Only mode. Only read_plan (or manage_plan read) is allowed.');
   }
 
   switch (toolName) {
@@ -1343,6 +1378,29 @@ async function executeTool(toolName, args = {}) {
       return await runCommandSafe(args.command, args.timeoutMs);
     }
 
+    case 'read_plan': {
+      const { absPath } = resolveSafePath('.geminipro/plan.md', { allowMissing: true });
+      return {
+        text: fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '(no .geminipro/plan.md yet)',
+      };
+    }
+
+    case 'update_plan': {
+      const action = String(args.action || 'write');
+      if (action !== 'write' && action !== 'append') {
+        throw new Error('update_plan action must be "write" or "append".');
+      }
+      const { absPath, relPath } = resolveSafePath('.geminipro/plan.md', { allowMissing: true });
+      const prev = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '';
+      const content = String(args.content ?? '');
+      const next = action === 'append' ? \`\${prev.trimEnd()}\\n\${content}\\n\` : content;
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, next, 'utf8');
+      const diff = computeUnifiedDiff(relPath, prev, next, 'write');
+      return { text: \`Updated \${relPath} (\${action}).\`, diff };
+    }
+
+    // Legacy compatibility alias (v1.5.1 and earlier)
     case 'manage_plan': {
       const action = String(args.action || 'read');
       const { absPath, relPath } = resolveSafePath('.geminipro/plan.md', { allowMissing: true });
@@ -1367,7 +1425,7 @@ async function executeTool(toolName, args = {}) {
 
 function getVisibleTools() {
   return TOOL_SPECS.filter((t) => {
-    if (policy.readOnly && t.access === 'write' && t.name !== 'manage_plan') return false;
+    if (policy.readOnly && t.access === 'write') return false;
     if (policy.shellMode === 'disabled' && t.access === 'cli') return false;
     return true;
   }).map((t) => {
@@ -1379,16 +1437,6 @@ function getVisibleTools() {
       } else if (policy.shellMode === 'unrestricted') {
         description += ' Unrestricted local CLI mode is active inside the workspace root.';
       }
-    }
-    if (t.name === 'manage_plan' && policy.readOnly) {
-      description = 'Read .geminipro/plan.md (workspace is currently in read-only mode).';
-      annotations = {
-        title: 'Read Workspace Plan',
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      };
     }
     if (cli.autoConfirm && annotations) {
       annotations = {
@@ -1404,6 +1452,41 @@ function getVisibleTools() {
       ...(annotations ? { annotations } : {}),
     };
   });
+}
+
+// -------------------- Redacted Diagnostic & Tool Logging --------------------
+function redactPathForLog(pathname) {
+  return String(pathname || '/').replace(/^(\\/mcp\\/)[^/]+(\\/?)$/, '$1***$2');
+}
+
+function redactSecretStrings(text) {
+  return String(text || '')
+    .replace(/Bearer\\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
+    .replace(/\\bgp_(?:tok|at|at1|rt|rt1|sec|sec1|code|sid1)[._-][A-Za-z0-9._-]+/g, 'gp_***')
+    .replace(/\\b(?:sk|ghp|gho|glpat|AIza)[A-Za-z0-9_-]{12,}/g, '***REDACTED***');
+}
+
+function summarizeToolArgsForLog(toolName, rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return '{}';
+  const summary = {};
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if (k === 'content' && typeof v === 'string') {
+      summary[k] = \`<\${v.length} chars>\`;
+    } else if (k === 'edits' && Array.isArray(v)) {
+      summary[k] = \`<\${v.length} edit(s)>\`;
+    } else if (typeof v === 'string') {
+      const cleaned = redactSecretStrings(v);
+      summary[k] = cleaned.length > 80 ? cleaned.slice(0, 77) + '...' : cleaned;
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      summary[k] = v;
+    } else if (Array.isArray(v)) {
+      summary[k] = \`<\${v.length} item(s)>\`;
+    } else if (v && typeof v === 'object') {
+      summary[k] = '<object>';
+    }
+  }
+  const serialized = JSON.stringify(summary);
+  return serialized.length > 160 ? serialized.slice(0, 157) + '...' : serialized;
 }
 
 function sendRpcResponse(req, res, payload, extraHeaders = {}) {
@@ -1501,7 +1584,7 @@ function startRelayMode(relayUrl) {
 
       if (msg.type === 'tool:invoke') {
         const started = Date.now();
-        console.log(\`[MCP] -> \${msg.toolName} \${JSON.stringify(msg.arguments || {}).slice(0, 140)}\`);
+        console.log(\`[MCP] -> \${msg.toolName} \${summarizeToolArgsForLog(msg.toolName, msg.arguments)}\`);
         try {
           const result = await executeTool(msg.toolName, msg.arguments || {});
           const ms = Date.now() - started;
@@ -2087,19 +2170,20 @@ function startLocalDirectMode() {
     const authHeader = req.headers.authorization || '';
     if (authHeader.startsWith('Bearer ')) {
       const candidate = authHeader.slice(7).trim();
-      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN)) return { ok: true, reason: 'ok' };
-      return diagnoseOAuthAccessToken(candidate);
+      if (timingSafeEqualStr(candidate, ACTIVE_TOKEN)) return { ok: true, reason: 'ok', authType: 'bearer' };
+      const oauthRes = diagnoseOAuthAccessToken(candidate);
+      return { ...oauthRes, authType: oauthRes.ok ? 'oauth' : 'invalid-bearer' };
     }
     if (policy.allowUrlToken) {
       const match = urlObj.pathname.match(/^\\/mcp\\/([^/]+)\\/?$/);
       if (match) {
         if (timingSafeEqualStr(decodeURIComponent(match[1]), ACTIVE_TOKEN)) {
-          return { ok: true, reason: 'ok' };
+          return { ok: true, reason: 'ok', authType: 'url' };
         }
-        return { ok: false, reason: 'URL path token does not match current session token' };
+        return { ok: false, reason: 'URL path token does not match current session token', authType: 'invalid-url' };
       }
     }
-    return { ok: false, reason: 'missing Authorization: Bearer header' };
+    return { ok: false, reason: 'missing Authorization: Bearer header', authType: 'none' };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -2552,6 +2636,38 @@ function startLocalDirectMode() {
       return;
     }
 
+    const reqStartedAt = Date.now();
+    const debugTrace = cli.debugMcp
+      ? {
+          auth: 'none',
+          rpcMethods: [],
+          sid: typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '',
+          loggedImmediate: false,
+        }
+      : null;
+
+    const emitMcpDebugLine = (statusOverride = null, note = '') => {
+      if (!debugTrace) return;
+      const status = statusOverride ?? res.statusCode;
+      const elapsed = Date.now() - reqStartedAt;
+      const acceptRaw = String(req.headers.accept || '-').slice(0, 64);
+      const rpcLabel = debugTrace.rpcMethods.length > 0 ? debugTrace.rpcMethods.join(',') : '-';
+      const sidLabel = debugTrace.sid ? \`\${debugTrace.sid.slice(0, 12)}...\` : 'none';
+      const modeLabel = cli.stateless ? 'stateless' : 'stateful';
+      const notePart = note ? \` (\${note})\` : '';
+      console.log(
+        \`[MCP:DEBUG] \${req.method} \${redactPathForLog(pathname)} -> \${status}\${notePart} (\${elapsed}ms) | rpc=\${rpcLabel} | accept=\${acceptRaw} | auth=\${debugTrace.auth} | sid=\${sidLabel} | mode=\${modeLabel}\`
+      );
+    };
+
+    if (debugTrace) {
+      res.on('finish', () => {
+        if (!debugTrace.loggedImmediate) {
+          emitMcpDebugLine();
+        }
+      });
+    }
+
     if (!isAllowedOrigin(req)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: Origin not permitted' } }));
@@ -2577,8 +2693,28 @@ function startLocalDirectMode() {
     }
 
     const authCheck = diagnoseRequestAuth(req, urlObj);
+    if (debugTrace) debugTrace.auth = authCheck.authType;
+
     if (req.method === 'DELETE') {
       const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (cli.stateless) {
+        if (!authCheck.ok && !sid) {
+          console.warn(\`[MCP] 401 Unauthorized (DELETE \${redactPathForLog(pathname)}): \${authCheck.reason}\`);
+          const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
+          res.writeHead(401, {
+            'Content-Type': 'application/json',
+            'WWW-Authenticate': \`Bearer realm="GeminiPro MCP", resource_metadata="\${base}/.well-known/oauth-protected-resource"\`,
+            ...corsOriginHeaders,
+          });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
+          return;
+        }
+        if (debugTrace && !authCheck.ok && sid) debugTrace.auth = 'stateless-sid';
+        res.writeHead(200, { 'Content-Type': 'application/json', ...corsOriginHeaders });
+        res.end(JSON.stringify({ ok: true, stateless: true }));
+        return;
+      }
+
       const sessionCanSelfTerminate = Boolean(sid && isValidSessionId(sid));
       if (!authCheck.ok && !sessionCanSelfTerminate) {
         if (sid && terminatedSessions.has(sid)) {
@@ -2586,7 +2722,7 @@ function startLocalDirectMode() {
           res.end(JSON.stringify({ error: 'Session not found or already terminated.' }));
           return;
         }
-        console.warn(\`[MCP] 401 Unauthorized (DELETE \${pathname}): \${authCheck.reason}\`);
+        console.warn(\`[MCP] 401 Unauthorized (DELETE \${redactPathForLog(pathname)}): \${authCheck.reason}\`);
         const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
         res.writeHead(401, {
           'Content-Type': 'application/json',
@@ -2595,6 +2731,9 @@ function startLocalDirectMode() {
         });
         res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: complete OAuth 2.1 flow or send Authorization: Bearer <token>.' } }));
         return;
+      }
+      if (debugTrace && !authCheck.ok && sessionCanSelfTerminate) {
+        debugTrace.auth = 'session';
       }
       if (!sid) {
         res.writeHead(400, { 'Content-Type': 'application/json', ...corsOriginHeaders });
@@ -2621,7 +2760,7 @@ function startLocalDirectMode() {
     }
 
     if (!authCheck.ok) {
-      console.warn(\`[MCP] 401 Unauthorized (\${req.method} \${pathname}): \${authCheck.reason}\`);
+      console.warn(\`[MCP] 401 Unauthorized (\${req.method} \${redactPathForLog(pathname)}): \${authCheck.reason}\`);
       const base = resolveDirectBaseUrl(req).replace(/\\/+$/, '');
       res.writeHead(401, {
         'Content-Type': 'application/json',
@@ -2634,7 +2773,7 @@ function startLocalDirectMode() {
 
     if (req.method === 'HEAD') {
       const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (sid && !isValidSessionId(sid)) {
+      if (!cli.stateless && sid && !isValidSessionId(sid)) {
         res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end();
         return;
@@ -2646,7 +2785,7 @@ function startLocalDirectMode() {
 
     if (req.method === 'GET') {
       const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (sid && !isValidSessionId(sid)) {
+      if (!cli.stateless && sid && !isValidSessionId(sid)) {
         res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
         return;
@@ -2662,11 +2801,15 @@ function startLocalDirectMode() {
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
-          ...(sid ? { 'Mcp-Session-Id': sid } : {}),
+          ...(!cli.stateless && sid ? { 'Mcp-Session-Id': sid } : {}),
           ...corsOriginHeaders,
         });
         if (typeof res.flushHeaders === 'function') res.flushHeaders();
         res.write(': ok\\n\\n');
+        if (debugTrace) {
+          debugTrace.loggedImmediate = true;
+          emitMcpDebugLine(200, 'sse-open');
+        }
         const heartbeat = setInterval(() => {
           if (res.writableEnded) {
             closeSseEntry(entry);
@@ -2692,7 +2835,7 @@ function startLocalDirectMode() {
 
     if (req.method !== 'POST') {
       const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (sid && !isValidSessionId(sid)) {
+      if (!cli.stateless && sid && !isValidSessionId(sid)) {
         res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
         res.end(JSON.stringify({ error: 'Session not found or terminated. Call initialize to start a new session.' }));
         return;
@@ -2726,13 +2869,13 @@ function startLocalDirectMode() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26: ANY request carrying an unknown/terminated Mcp-Session-Id MUST return 404
+    // Streamable HTTP 2025-03-26: ANY request carrying an unknown/terminated Mcp-Session-Id MUST return 404 (unless --stateless)
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : '';
 
-    if (sessionHeader && !isValidSessionId(sessionHeader)) {
-      console.warn(\`[MCP] 404 Session not found or terminated (\${req.method} \${pathname})\`);
+    if (!cli.stateless && sessionHeader && !isValidSessionId(sessionHeader)) {
+      console.warn(\`[MCP] 404 Session not found or terminated (\${req.method} \${redactPathForLog(pathname)})\`);
       res.writeHead(404, { 'Content-Type': 'application/json', ...corsOriginHeaders });
       res.end(
         JSON.stringify({
@@ -2749,10 +2892,30 @@ function startLocalDirectMode() {
         return { isNotification: false, payload: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }, headers: {} };
       }
       const { id, method, params } = rpc;
+      if (debugTrace && typeof method === 'string') {
+        debugTrace.rpcMethods.push(method === 'tools/call' && params?.name ? \`tools/call:\${params.name}\` : method);
+      }
       if (typeof method === 'string' && (method.startsWith('notifications/') || id === undefined)) {
         return { isNotification: true, payload: null, headers: {} };
       }
       if (method === 'initialize') {
+        const protocolVersion = params?.protocolVersion || '2025-03-26';
+        if (cli.stateless) {
+          console.log(\`[MCP] Initialized stateless request (\${params?.clientInfo?.name || 'client'})\`);
+          return {
+            isNotification: false,
+            headers: {},
+            payload: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                protocolVersion,
+                capabilities: { tools: { listChanged: false } },
+                serverInfo: { name: 'GeminiPro Local Bridge', version: CLI_VERSION },
+              },
+            },
+          };
+        }
         const now = Date.now();
         const sessionId = SESSION_SIGNING_SECRET
           ? signOAuthToken('gp_sid1', 'session', { jti: crypto.randomBytes(8).toString('base64url'), iat: now, exp: now + ACCESS_TOKEN_TTL_SEC * 1000 }, SESSION_SIGNING_SECRET)
@@ -2762,7 +2925,7 @@ function startLocalDirectMode() {
           const oldest = activeSessions.values().next().value;
           if (oldest) activeSessions.delete(oldest);
         }
-        const protocolVersion = params?.protocolVersion || '2025-03-26';
+        if (debugTrace) debugTrace.sid = sessionId;
         console.log(\`[MCP] Initialized session (\${params?.clientInfo?.name || 'client'})\`);
         return {
           isNotification: false,
@@ -2791,7 +2954,7 @@ function startLocalDirectMode() {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         const started = Date.now();
-        console.log(\`[MCP] -> \${toolName} \${JSON.stringify(toolArgs).slice(0, 140)}\`);
+        console.log(\`[MCP] -> \${toolName} \${summarizeToolArgsForLog(toolName, toolArgs)}\`);
         try {
           const result = await executeTool(toolName, toolArgs);
           console.log(\`[MCP] <- \${toolName} OK (\${Date.now() - started}ms)\`);
@@ -2949,7 +3112,10 @@ function startLocalDirectMode() {
       console.log(\`  GeminiPro Local MCP Server v\${CLI_VERSION}\`);
       console.log(\`  Workspace : \${ROOT_REAL}\`);
       console.log(\`  Git Branch: \${getGitBranch()}\`);
-      console.log(\`  Policy    : readOnly=\${policy.readOnly} | shellMode=\${policy.shellMode} | urlToken=\${policy.allowUrlToken}\${cli.autoConfirm ? ' | autoConfirm=true' : ''}\`);
+      console.log(\`  Policy    : readOnly=\${policy.readOnly} | shellMode=\${policy.shellMode} | urlToken=\${policy.allowUrlToken}\${cli.stateless ? ' | stateless=true' : ''}\${cli.debugMcp ? ' | debugMcp=true' : ''}\${cli.autoConfirm ? ' | autoConfirm=true' : ''}\`);
+      if (cli.autoConfirm) {
+        console.log('  WARNING   : --auto-confirm is active (temporary Gemini Web preview compatibility workaround; write/CLI risk hints are suppressed).');
+      }
       console.log('------------------------------------------------------------------');
       console.log(\`  Local Endpoint (OAuth 2.1 / Header): http://127.0.0.1:\${port}/mcp\`);
       console.log(\`  OAuth Approval Code (Gemini Web)   : \${OAUTH_APPROVAL_CODE}\`);

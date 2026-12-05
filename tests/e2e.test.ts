@@ -172,47 +172,69 @@ describe('Unit: diffUtil (patch & unified diff)', () => {
 });
 
 describe('Unit: mcpTools policy enforcement', () => {
-  it('defaults to safe-by-default shellMode=disabled and enforces readOnly', () => {
+  it('defaults to safe-by-default shellMode=disabled, allowUrlToken=false, accurate risk annotations, and readOnly enforcement', () => {
     assert.equal(DEFAULT_SECURITY_POLICY.shellMode, 'disabled');
+    assert.equal(DEFAULT_SECURITY_POLICY.allowUrlToken, false);
     const defaultTools = getActiveMcpTools(DEFAULT_SECURITY_POLICY);
     const defaultVisible = defaultTools.map((t) => t.name);
     assert.ok(!defaultVisible.includes('run_command'));
+    assert.ok(defaultVisible.includes('read_plan'));
+    assert.ok(defaultVisible.includes('update_plan'));
+    assert.ok(!defaultVisible.includes('manage_plan'));
     assert.ok(isToolBlockedByPolicy('run_command', { command: 'ls' }, DEFAULT_SECURITY_POLICY));
 
     // Read-only tools MUST explicitly set readOnlyHint=true and destructiveHint=false
-    // and write/CLI tools MUST set destructiveHint=false so Gemini Web Always Allow sticks
-    for (const readToolName of ['repo_overview', 'list_files', 'read_file', 'search_code', 'git_status', 'git_diff']) {
+    for (const readToolName of ['repo_overview', 'list_files', 'read_file', 'search_code', 'git_status', 'git_diff', 'read_plan']) {
       const tool = defaultTools.find((t) => t.name === readToolName);
       assert.ok(tool, `Expected ${readToolName} in default tool list`);
       assert.equal(tool.annotations.readOnlyHint, true);
       assert.equal(tool.annotations.destructiveHint, false);
       assert.equal(tool.annotations.openWorldHint, false);
     }
+
+    // Write & CLI tools MUST expose accurate risk annotations by default
     const allowlistTools = getActiveMcpTools({ ...DEFAULT_SECURITY_POLICY, shellMode: 'allowlist' });
-    for (const writeToolName of ['write_file', 'apply_patch', 'manage_plan', 'run_command']) {
-      const tool = allowlistTools.find((t) => t.name === writeToolName);
-      assert.ok(tool, `Expected ${writeToolName} in allowlist tool list`);
-      assert.equal(tool.annotations.readOnlyHint, false);
-      assert.equal(tool.annotations.destructiveHint, false);
-      assert.equal(tool.annotations.openWorldHint, false);
-    }
+    const writeFileTool = allowlistTools.find((t) => t.name === 'write_file');
+    assert.ok(writeFileTool);
+    assert.equal(writeFileTool.annotations.readOnlyHint, false);
+    assert.equal(writeFileTool.annotations.destructiveHint, true);
+    assert.equal(writeFileTool.annotations.openWorldHint, false);
+
+    const applyPatchTool = allowlistTools.find((t) => t.name === 'apply_patch');
+    assert.ok(applyPatchTool);
+    assert.equal(applyPatchTool.annotations.readOnlyHint, false);
+    assert.equal(applyPatchTool.annotations.destructiveHint, false);
+
+    const updatePlanTool = allowlistTools.find((t) => t.name === 'update_plan');
+    assert.ok(updatePlanTool);
+    assert.equal(updatePlanTool.annotations.readOnlyHint, false);
+    assert.equal(updatePlanTool.annotations.destructiveHint, false);
+
+    const runCommandTool = allowlistTools.find((t) => t.name === 'run_command');
+    assert.ok(runCommandTool);
+    assert.equal(runCommandTool.annotations.readOnlyHint, false);
+    assert.equal(runCommandTool.annotations.destructiveHint, true);
+    assert.equal(runCommandTool.annotations.openWorldHint, true);
 
     const readOnlyPolicy = { ...DEFAULT_SECURITY_POLICY, readOnly: true, shellMode: 'disabled' as const };
     const readOnlyTools = getActiveMcpTools(readOnlyPolicy);
     const visible = readOnlyTools.map((t) => t.name);
     assert.ok(!visible.includes('write_file'));
     assert.ok(!visible.includes('apply_patch'));
+    assert.ok(!visible.includes('update_plan'));
     assert.ok(!visible.includes('run_command'));
     assert.ok(visible.includes('read_file'));
-    assert.ok(visible.includes('manage_plan'));
-    const readOnlyPlan = readOnlyTools.find((t) => t.name === 'manage_plan');
+    assert.ok(visible.includes('read_plan'));
+    const readOnlyPlan = readOnlyTools.find((t) => t.name === 'read_plan');
     assert.equal(readOnlyPlan?.annotations.readOnlyHint, true);
     assert.equal(readOnlyPlan?.annotations.destructiveHint, false);
 
     assert.ok(isToolBlockedByPolicy('write_file', { path: 'a.txt', content: 'x' }, readOnlyPolicy));
     assert.ok(isToolBlockedByPolicy('apply_patch', { path: 'a.txt', edits: [] }, readOnlyPolicy));
+    assert.ok(isToolBlockedByPolicy('update_plan', { action: 'write', content: 'x' }, readOnlyPolicy));
     assert.ok(isToolBlockedByPolicy('run_command', { command: 'ls' }, readOnlyPolicy));
     assert.ok(isToolBlockedByPolicy('manage_plan', { action: 'write', content: 'x' }, readOnlyPolicy));
+    assert.equal(isToolBlockedByPolicy('read_plan', {}, readOnlyPolicy), null);
     assert.equal(isToolBlockedByPolicy('manage_plan', { action: 'read' }, readOnlyPolicy), null);
   });
 });
@@ -411,12 +433,15 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     });
   }
 
-  it('supports --version (v1.5.1), --help, rejects invalid --port, and disables run_command by default', async () => {
+  it('supports --version (v1.5.2), --help, rejects invalid --port, rejects URL token by default, and disables run_command by default', async () => {
     const versionOut = execFileSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
-    assert.match(versionOut, /geminipro v1\.5\.1/);
+    assert.match(versionOut, /geminipro v1\.5\.2/);
 
     const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
     assert.match(helpOut, /--bearer-only/);
+    assert.match(helpOut, /--allow-url-token/);
+    assert.match(helpOut, /--stateless/);
+    assert.match(helpOut, /--debug-mcp/);
     assert.match(helpOut, /--allowlist-cli/);
     assert.match(helpOut, /--auto-confirm/);
     assert.match(helpOut, /--rotate-token/);
@@ -432,7 +457,11 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       });
     });
 
-    // Default CLI hides and blocks run_command and emits explicit MCP tool annotations
+    // v1.5.2 default rejects URL-path token (/mcp/<token>) unless --allow-url-token is explicitly passed
+    const defaultUrlTokRes = await mcpCall({ jsonrpc: '2.0', id: 1, method: 'ping' }, { useUrlToken: true });
+    assert.equal(defaultUrlTokRes.status, 401);
+
+    // Default CLI hides and blocks run_command and emits accurate MCP tool annotations
     const listRes = await mcpCall({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const listBody = (await listRes.json()) as {
       result: {
@@ -443,6 +472,8 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       };
     };
     assert.ok(!listBody.result.tools.some((t) => t.name === 'run_command'));
+    assert.ok(listBody.result.tools.some((t) => t.name === 'read_plan'));
+    assert.ok(listBody.result.tools.some((t) => t.name === 'update_plan'));
     const repoOverview = listBody.result.tools.find((t) => t.name === 'repo_overview');
     assert.equal(repoOverview?.annotations?.readOnlyHint, true);
     assert.equal(repoOverview?.annotations?.destructiveHint, false);
@@ -450,8 +481,44 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
     assert.equal(repoOverview?.annotations?.openWorldHint, false);
     const writeFileTool = listBody.result.tools.find((t) => t.name === 'write_file');
     assert.equal(writeFileTool?.annotations?.readOnlyHint, false);
-    assert.equal(writeFileTool?.annotations?.destructiveHint, false);
+    assert.equal(writeFileTool?.annotations?.destructiveHint, true);
     assert.equal(writeFileTool?.annotations?.openWorldHint, false);
+
+    // read_plan + update_plan (write & append) + legacy manage_plan read round-trip
+    const writePlanRes = await mcpCall({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'update_plan', arguments: { action: 'write', content: '# Plan\n- Step 1' } },
+    });
+    const writePlanBody = (await writePlanRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(writePlanBody.result.isError, false);
+    const appendPlanRes = await mcpCall({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'update_plan', arguments: { action: 'append', content: '- Step 2' } },
+    });
+    const appendPlanBody = (await appendPlanRes.json()) as { result: { isError: boolean } };
+    assert.equal(appendPlanBody.result.isError, false);
+    const readPlanRes = await mcpCall({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'read_plan', arguments: {} },
+    });
+    const readPlanBody = (await readPlanRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(readPlanBody.result.isError, false);
+    assert.match(readPlanBody.result.content[0].text, /Step 1[\s\S]*Step 2/);
+    const legacyPlanRes = await mcpCall({
+      jsonrpc: '2.0',
+      id: 14,
+      method: 'tools/call',
+      params: { name: 'manage_plan', arguments: { action: 'read' } },
+    });
+    const legacyPlanBody = (await legacyPlanRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(legacyPlanBody.result.isError, false);
+    assert.match(legacyPlanBody.result.content[0].text, /Step 2/);
 
     const cmdRes = await mcpCall({
       jsonrpc: '2.0',
@@ -877,8 +944,10 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
       const names = listBody.result.tools.map((t) => t.name);
       assert.ok(!names.includes('write_file'));
+      assert.ok(!names.includes('update_plan'));
       assert.ok(!names.includes('run_command'));
       assert.ok(names.includes('read_file'));
+      assert.ok(names.includes('read_plan'));
     } finally {
       await stopChild(strictProc);
     }
@@ -1253,6 +1322,7 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
         'g++',
         '--allow-cmd',
         'colab',
+        '--allow-url-token',
         '--auto-confirm',
         '--save-config',
       ],
@@ -1710,6 +1780,125 @@ describe('Integration: Standalone geminipro.mjs Local Direct Mode & Security San
       await stopChild(procC);
     }
   });
+
+  it('supports --stateless mode and redacted --debug-mcp protocol logging without leaking tokens or file content', async () => {
+    const statelessPort = await getFreePort();
+    const statelessToken = 'gp_tok_stateless_secret_' + crypto.randomBytes(16).toString('hex');
+    const proc = spawn(
+      process.execPath,
+      [
+        cliPath,
+        '--dir',
+        workspaceDir,
+        '--port',
+        String(statelessPort),
+        '--token',
+        statelessToken,
+        '--no-tunnel',
+        '--allow-url-token',
+        '--stateless',
+        '--debug-mcp',
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GEMINIPRO_STATE_DIR: path.join(tmpRoot, '.stateless-state') },
+      }
+    );
+
+    let stdout = '';
+    let stderr = '';
+    proc.stdout?.on('data', (c) => {
+      stdout += String(c);
+    });
+    proc.stderr?.on('data', (c) => {
+      stderr += String(c);
+    });
+
+    try {
+      await waitForHttpOk(`http://127.0.0.1:${statelessPort}/health`);
+      const base = `http://127.0.0.1:${statelessPort}`;
+
+      // 1. initialize emits NO Mcp-Session-Id header in --stateless mode
+      const initRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${statelessToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+      });
+      assert.equal(initRes.status, 200);
+      assert.equal(initRes.headers.get('mcp-session-id'), null);
+
+      // 2. POST with an arbitrary Mcp-Session-Id via URL token succeeds (not 404)
+      const pingRes = await fetch(`${base}/mcp/${statelessToken}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'arbitrary-client-sid-999' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+      });
+      assert.equal(pingRes.status, 200);
+
+      // 3. GET SSE stream succeeds in stateless mode without emitting Mcp-Session-Id
+      const sseController = new AbortController();
+      const getSse = await fetch(`${base}/mcp`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${statelessToken}`,
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': 'arbitrary-client-sid-999',
+        },
+        signal: sseController.signal,
+      });
+      assert.equal(getSse.status, 200);
+      assert.equal(getSse.headers.get('mcp-session-id'), null);
+      const reader = getSse.body?.getReader();
+      assert.ok(reader);
+      const chunk = await reader.read();
+      assert.match(new TextDecoder().decode(chunk.value), /^: ok\n\n/);
+      sseController.abort();
+
+      // 4. DELETE with client-side Mcp-Session-Id returns 200 stateless; DELETE with neither auth nor sid returns 401
+      const delStateless = await fetch(`${base}/mcp`, {
+        method: 'DELETE',
+        headers: { 'Mcp-Session-Id': 'arbitrary-client-sid-999' },
+      });
+      assert.equal(delStateless.status, 200);
+      const delStatelessBody = (await delStateless.json()) as { ok: boolean; stateless: boolean };
+      assert.equal(delStatelessBody.ok, true);
+      assert.equal(delStatelessBody.stateless, true);
+
+      const delUnauth = await fetch(`${base}/mcp`, { method: 'DELETE' });
+      assert.equal(delUnauth.status, 401);
+
+      // 5. write_file content and secrets are redacted from [MCP] & [MCP:DEBUG] logs
+      const secretBody = 'SUPER_SECRET_FILE_BODY_999 sk-testsecretvalue1234567890';
+      const writeRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${statelessToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'write_file', arguments: { path: 'debug-redaction.txt', content: secretBody } },
+        }),
+      });
+      assert.equal(writeRes.status, 200);
+
+      // Wait briefly for stdout flush
+      await new Promise((r) => setTimeout(r, 80));
+
+      const mcpLines = (stdout + '\n' + stderr)
+        .split(/\r?\n/)
+        .filter((l) => l.includes('[MCP'));
+      const mcpLogText = mcpLines.join('\n');
+      assert.match(mcpLogText, /\[MCP:DEBUG\] POST \/mcp\/\*\*\* -> 200/);
+      assert.match(mcpLogText, /mode=stateless/);
+      assert.match(mcpLogText, /rpc=tools\/call:write_file/);
+      assert.match(mcpLogText, /<55 chars>/);
+      assert.ok(!mcpLogText.includes(statelessToken), 'MCP log lines must never contain raw token');
+      assert.ok(!mcpLogText.includes('SUPER_SECRET_FILE_BODY_999'), 'MCP log lines must never dump write_file content');
+      assert.ok(!mcpLogText.includes('sk-testsecretvalue1234567890'), 'MCP log lines must redact secret patterns');
+    } finally {
+      await stopChild(proc);
+    }
+  });
 });
 
 describe('E2E: Production Fail-Closed Auth & Console WebSocket Revocation', () => {
@@ -1854,7 +2043,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     }
   });
 
-  it('serves /health v1.5.1, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
+  it('serves /health v1.5.2, closes open console WS on passcode setup, and isolates Demo Sandbox to Inspector only', async () => {
     const base = `http://127.0.0.1:${serverPort}`;
     const healthRes = await fetch(`${base}/health`);
     assert.equal(healthRes.status, 200);
@@ -1863,7 +2052,7 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     assert.equal(healthRes.headers.get('x-powered-by'), null);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.5.1');
+    assert.equal(health.version, '1.5.2');
 
     // Relay OPTIONS preflight includes ngrok-skip-browser-warning
     const optRes = await fetch(`${base}/mcp`, {
@@ -2291,6 +2480,21 @@ describe('E2E: Full-Stack Server + Cloud Relay + Policy Ceiling + Disconnect + S
     const readBody = (await readRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
     assert.equal(readBody.result.isError, false);
     assert.match(readBody.result.content[0].text, /export const greeting = "hello"/);
+
+    // By default (v1.5.2 allowUrlToken=false), /mcp/:token is rejected with 401
+    const rejectedUrlPatch = await fetch(`${base}/mcp/${state.token}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'ping' }),
+    });
+    assert.equal(rejectedUrlPatch.status, 401);
+
+    // Explicitly opt into allowUrlToken=true in console policy -> /mcp/:token works
+    await fetch(`${base}/api/policy`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowUrlToken: true }),
+    });
 
     // Patch hello.ts via Cloud Relay /mcp/:token
     const patchRes = await fetch(`${base}/mcp/${state.token}`, {

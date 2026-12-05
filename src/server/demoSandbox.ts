@@ -348,6 +348,28 @@ export class DemoSandboxWorkspace {
         };
       }
 
+      case 'read_plan': {
+        const planPath = '.geminipro/plan.md';
+        return { text: this.files.get(planPath) ?? '(no plan saved yet)' };
+      }
+
+      case 'update_plan': {
+        const action = String(args.action ?? 'write');
+        if (action !== 'write' && action !== 'append') {
+          throw new Error('update_plan action must be "write" or "append".');
+        }
+        const planPath = '.geminipro/plan.md';
+        const body = String(args.content ?? '');
+        const prev = this.files.get(planPath) ?? '';
+        const next = action === 'append' ? `${prev.trimEnd()}\n${body}\n` : body;
+        this.files.set(planPath, next);
+        const diff = computeUnifiedDiff(planPath, prev, next, 'write');
+        return {
+          text: `Updated ${planPath} (${action}).`,
+          diff,
+        };
+      }
+
       case 'manage_plan': {
         const action = String(args.action ?? 'read');
         const planPath = '.geminipro/plan.md';
