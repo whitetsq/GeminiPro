@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Copy,
   Download,
   Lock,
   PlugZap,
+  RefreshCw,
   ShieldCheck,
   TerminalSquare,
   X,
@@ -15,8 +17,10 @@ import type {
   ConsoleAuthStatus,
   InvocationLog,
   SecurityPolicy,
+  WorkspaceLockStatus,
 } from './shared/types.ts';
 import {
+  ApiError,
   clearBridgeLogs,
   disableConsoleLock,
   disconnectLocalAgent,
@@ -40,8 +44,8 @@ import { PolicyView } from './components/PolicyView.tsx';
 type NavTab = 'connect' | 'monitor' | 'inspector' | 'policy';
 
 const TAB_META: Record<NavTab, { label: string; breadcrumb: string }> = {
-  connect: { label: '快速接入', breadcrumb: '快速接入与 CLI 启动' },
-  monitor: { label: '实时监控', breadcrumb: '实时调用与 Diff 监控' },
+  connect: { label: '快速接入', breadcrumb: 'Local-first CLI 与接入' },
+  monitor: { label: '实时监控', breadcrumb: '脱敏审计与并发锁监控' },
   inspector: { label: 'MCP 自检台', breadcrumb: 'MCP 协议在线自检' },
   policy: { label: '安全策略', breadcrumb: '权限边界与令牌管理' },
 };
@@ -54,6 +58,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('connect');
   const [bridgeState, setBridgeState] = useState<BridgeStateSnapshot | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [apiBannerError, setApiBannerError] = useState<string | null>(null);
+  const [reloadingState, setReloadingState] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -70,43 +76,68 @@ export default function App() {
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 2600);
+    }, 2800);
   }, []);
+
+  const reportApiError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof ApiError && err.code === 'ABORTED') return;
+    const message = err instanceof Error ? err.message : fallback;
+    setApiBannerError(message);
+    showToast(message);
+  }, [showToast]);
 
   // 1. Check console auth status on mount
   useEffect(() => {
-    let active = true;
-    fetchAuthStatus(sessionToken)
+    const controller = new AbortController();
+    fetchAuthStatus(sessionToken, controller.signal)
       .then((status) => {
-        if (!active) return;
+        setAuthError(null);
         setAuthStatus(status);
       })
       .catch((err) => {
-        if (!active) return;
+        if (err instanceof ApiError && err.code === 'ABORTED') return;
         setAuthError(err instanceof Error ? err.message : '连接服务端失败');
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [sessionToken]);
 
   const canAccessDashboard = Boolean(authStatus && (authStatus.mode === 'open' || authStatus.authenticated));
 
+  const reloadBridgeSnapshot = useCallback(async () => {
+    setReloadingState(true);
+    try {
+      const snapshot = await fetchBridgeState(sessionToken);
+      setBridgeState(snapshot);
+      setApiBannerError(null);
+    } catch (err) {
+      reportApiError(err, '刷新桥接状态失败');
+    } finally {
+      setReloadingState(false);
+    }
+  }, [sessionToken, reportApiError]);
+
   // 2. Load authoritative state + subscribe to live /ws/console once allowed
   useEffect(() => {
     if (!canAccessDashboard) return;
 
+    const controller = new AbortController();
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let delay = 1200;
 
-    fetchBridgeState(sessionToken)
+    fetchBridgeState(sessionToken, controller.signal)
       .then((snapshot) => {
-        if (!disposed) setBridgeState(snapshot);
+        if (!disposed) {
+          setBridgeState(snapshot);
+          setApiBannerError(null);
+        }
       })
-      .catch(() => {
-        if (!disposed) showToast('读取桥接状态失败，正在重试...');
+      .catch((err) => {
+        if (disposed || (err instanceof ApiError && err.code === 'ABORTED')) return;
+        setApiBannerError(err instanceof Error ? err.message : '读取桥接状态失败，请点击重试');
       });
 
     const connectWs = () => {
@@ -133,6 +164,7 @@ export default function App() {
 
         if (msg.type === 'state:init' && msg.snapshot) {
           setBridgeState(msg.snapshot as BridgeStateSnapshot);
+          setApiBannerError(null);
           return;
         }
 
@@ -142,7 +174,17 @@ export default function App() {
             case 'agent:status':
               return { ...prev, agent: msg.agent as AgentMetadata };
             case 'policy:updated':
-              return { ...prev, policy: msg.policy as SecurityPolicy };
+              return {
+                ...prev,
+                policy: msg.policy as SecurityPolicy,
+                policyVersion:
+                  typeof msg.policyVersion === 'number' ? msg.policyVersion : prev.policyVersion,
+              };
+            case 'lock:updated':
+              return {
+                ...prev,
+                workspaceLock: msg.workspaceLock as WorkspaceLockStatus,
+              };
             case 'sandbox:updated':
               return { ...prev, demoSandboxEnabled: Boolean(msg.demoSandboxEnabled) };
             case 'log:appended': {
@@ -188,10 +230,11 @@ export default function App() {
 
     return () => {
       disposed = true;
+      controller.abort();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, [canAccessDashboard, sessionToken, showToast]);
+  }, [canAccessDashboard, sessionToken]);
 
   const handleCopyText = useCallback(
     (label: string, text: string) => {
@@ -206,55 +249,94 @@ export default function App() {
   const handleDownloadCli = useCallback(async () => {
     try {
       await downloadCliScriptFile(sessionToken);
+      setApiBannerError(null);
       showToast('已开始下载 geminipro.mjs');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '下载失败');
+      reportApiError(err, '下载 CLI 失败');
     }
-  }, [sessionToken, showToast]);
+  }, [sessionToken, showToast, reportApiError]);
 
   const handlePreviewCli = useCallback(async () => {
     return fetchCliScriptSource(sessionToken);
   }, [sessionToken]);
 
   const handleDisconnectAgent = useCallback(async () => {
-    await disconnectLocalAgent(sessionToken);
-    showToast('已断开本地代理连接');
-  }, [sessionToken, showToast]);
+    try {
+      await disconnectLocalAgent(sessionToken);
+      setApiBannerError(null);
+      showToast('已断开本地代理连接');
+    } catch (err) {
+      reportApiError(err, '断开本地代理失败');
+    }
+  }, [sessionToken, showToast, reportApiError]);
 
   const handleUpdatePolicy = useCallback(
     async (patch: Partial<SecurityPolicy>) => {
-      const { policy } = await updateSecurityPolicy(sessionToken, patch);
-      setBridgeState((prev) => (prev ? { ...prev, policy } : prev));
-      showToast('安全策略已更新并同步');
+      try {
+        const { policy, policyVersion } = await updateSecurityPolicy(sessionToken, patch);
+        setBridgeState((prev) =>
+          prev
+            ? {
+                ...prev,
+                policy,
+                policyVersion: policyVersion ?? prev.policyVersion,
+              }
+            : prev
+        );
+        setApiBannerError(null);
+        showToast('安全策略已更新并同步');
+      } catch (err) {
+        reportApiError(err, '更新安全策略失败');
+      }
     },
-    [sessionToken, showToast]
+    [sessionToken, showToast, reportApiError]
   );
 
   const handleRotateToken = useCallback(async () => {
-    const nextState = await rotateBridgeToken(sessionToken);
-    setBridgeState(nextState);
-    showToast('已生成新的访问令牌，旧链接已失效');
-  }, [sessionToken, showToast]);
+    try {
+      const nextState = await rotateBridgeToken(sessionToken);
+      setBridgeState(nextState);
+      setApiBannerError(null);
+      showToast('已生成新的访问令牌，旧链接已失效');
+    } catch (err) {
+      reportApiError(err, '重置访问令牌失败');
+    }
+  }, [sessionToken, showToast, reportApiError]);
 
   const handleClearLogs = useCallback(async () => {
-    await clearBridgeLogs(sessionToken);
-    setBridgeState((prev) => (prev ? { ...prev, logs: [] } : prev));
-    showToast('已清空调用日志');
-  }, [sessionToken, showToast]);
+    try {
+      await clearBridgeLogs(sessionToken);
+      setBridgeState((prev) => (prev ? { ...prev, logs: [] } : prev));
+      setApiBannerError(null);
+      showToast('已清空调用日志');
+    } catch (err) {
+      reportApiError(err, '清空日志失败');
+    }
+  }, [sessionToken, showToast, reportApiError]);
 
   const handleToggleSandbox = useCallback(
     async (enabled: boolean) => {
-      const res = await updateDemoSandbox(sessionToken, { enabled });
-      setBridgeState((prev) => (prev ? { ...prev, demoSandboxEnabled: res.demoSandboxEnabled } : prev));
-      showToast(enabled ? '已开启内置演练沙箱' : '已关闭内置演练沙箱');
+      try {
+        const res = await updateDemoSandbox(sessionToken, { enabled });
+        setBridgeState((prev) => (prev ? { ...prev, demoSandboxEnabled: res.demoSandboxEnabled } : prev));
+        setApiBannerError(null);
+        showToast(enabled ? '已开启内置演练沙箱' : '已关闭内置演练沙箱');
+      } catch (err) {
+        reportApiError(err, '更新沙箱开关失败');
+      }
     },
-    [sessionToken, showToast]
+    [sessionToken, showToast, reportApiError]
   );
 
   const handleResetSandbox = useCallback(async () => {
-    await updateDemoSandbox(sessionToken, { reset: true });
-    showToast('内置演练沙箱文件已重置');
-  }, [sessionToken, showToast]);
+    try {
+      await updateDemoSandbox(sessionToken, { reset: true });
+      setApiBannerError(null);
+      showToast('内置演练沙箱文件已重置');
+    } catch (err) {
+      reportApiError(err, '重置沙箱失败');
+    }
+  }, [sessionToken, showToast, reportApiError]);
 
   const handleLockButtonClick = async () => {
     if (authStatus?.mode === 'locked') {
@@ -276,7 +358,7 @@ export default function App() {
       setAuthStatus({ mode: 'open', authenticated: true });
       showToast('已关闭控制台口令锁');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '操作失败');
+      reportApiError(err, '关闭口令保护失败');
     }
   };
 
@@ -304,8 +386,15 @@ export default function App() {
   if (authError) {
     return (
       <div className="min-h-screen bg-[#0B0F17] text-[#E6EDF3] flex items-center justify-center p-6">
-        <div className="max-w-md border border-[#DC2626]/40 bg-[#111827] rounded-xl p-6 text-sm text-[#FCA5A5]">
-          {authError}
+        <div className="max-w-md border border-[#DC2626]/40 bg-[#111827] rounded-xl p-6 space-y-4 text-sm text-[#FCA5A5]">
+          <div>{authError}</div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-3.5 py-1.5 rounded-lg border border-[#2D3A4F] bg-[#172033] text-xs text-white hover:bg-[#1E293B] cursor-pointer"
+          >
+            重新加载
+          </button>
         </div>
       </div>
     );
@@ -336,6 +425,11 @@ export default function App() {
     { id: 'inspector', icon: TerminalSquare },
     { id: 'policy', icon: ShieldCheck },
   ];
+
+  const lockStatus = bridgeState?.workspaceLock;
+  const lockBusy = Boolean(
+    lockStatus && (lockStatus.mode === 'writing' || lockStatus.queuedWriters > 0)
+  );
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-[#E6EDF3] flex flex-col md:flex-row">
@@ -378,7 +472,7 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Real Live Bridge Telemetry Block */}
+        {/* Real Live Bridge & Workspace Lock Telemetry Block */}
         <div className="hidden md:block p-4 border-t border-[#1F2937] space-y-3">
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-[#94A3B8]">
@@ -398,6 +492,20 @@ export default function App() {
             {bridgeState?.agent.connected && (
               <div className="font-mono text-[11px] text-[#CBD5E1] truncate">
                 {bridgeState.agent.workspaceName} · {bridgeState.agent.gitBranch}
+              </div>
+            )}
+            {lockStatus && (
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                <span className="text-[#64748B]">工作区锁</span>
+                <span className={lockBusy ? 'text-[#D97706]' : 'text-[#94A3B8]'}>
+                  {lockStatus.mode === 'writing'
+                    ? `写入中 · ${lockStatus.activeWriter?.toolName || 'write'}${
+                        lockStatus.queuedWriters > 0 ? ` (排队 ${lockStatus.queuedWriters})` : ''
+                      }`
+                    : lockStatus.mode === 'reading'
+                      ? `并发读 ${lockStatus.activeReaders}`
+                      : '空闲'}
+                </span>
               </div>
             )}
             <div className="flex items-center justify-between text-[11px] text-[#64748B]">
@@ -469,7 +577,39 @@ export default function App() {
 
         {/* Active Tab Body */}
         <main className="flex-1 overflow-y-auto p-6">
-          <div className="max-w-6xl mx-auto">
+          <div className="max-w-6xl mx-auto space-y-4">
+            {/* Recoverable API Error Banner */}
+            {apiBannerError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-[#FCA5A5]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0" />
+                  <span className="truncate">{apiBannerError}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={reloadBridgeSnapshot}
+                    disabled={reloadingState}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#DC2626]/40 bg-[#111827] hover:bg-[#172033] text-white transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${reloadingState ? 'animate-spin' : ''}`} />
+                    <span>重试</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setApiBannerError(null)}
+                    className="p-1 text-[#FCA5A5] hover:text-white cursor-pointer"
+                    aria-label="关闭错误提示"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {!bridgeState ? (
               <div className="rounded-xl border border-[#1F2937] bg-[#111827] p-8 space-y-3 animate-pulse">
                 <div className="h-5 w-48 bg-[#1F2937] rounded" />
@@ -491,6 +631,8 @@ export default function App() {
                 {activeTab === 'monitor' && (
                   <MonitorView
                     logs={bridgeState.logs}
+                    workspaceLock={bridgeState.workspaceLock}
+                    policyVersion={bridgeState.policyVersion}
                     onClearLogs={handleClearLogs}
                     onNavigateInspector={() => setActiveTab('inspector')}
                   />

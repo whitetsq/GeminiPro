@@ -1,19 +1,28 @@
 {
   "name": "geminipro",
   "private": true,
-  "version": "1.5.2",
-  "description": "Lightweight local CLI and Streamable HTTP MCP bridge connecting your local codebase and CLI tools directly to Gemini web.",
+  "version": "2.0.0",
+  "description": "Local-first zero-dependency CLI runtime and Streamable HTTP MCP bridge with global default read-only security boundaries and optional Cloud Relay.",
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "geminipro": "./dist/geminipro.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts --prod",
-    "build": "vite build",
+    "build": "vite build && npm run build:cli",
+    "build:cli": "tsx scripts/build-cli.ts",
+    "verify:cli": "tsx scripts/verify-cli-artifact.ts",
     "preview": "vite preview",
-    "test": "tsx --test tests/e2e.test.ts",
+    "test:unit": "tsx --test tests/unit.test.ts",
+    "test:security": "tsx --test tests/security.test.ts",
+    "test:cli": "tsx --test tests/cli-direct.test.ts",
+    "test:relay": "tsx --test tests/relay-e2e.test.ts",
+    "test": "tsx --test tests/unit.test.ts tests/security.test.ts tests/cli-direct.test.ts tests/relay-e2e.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

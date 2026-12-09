@@ -2,6 +2,8 @@ export type BridgeMode = 'local-direct' | 'cloud-relay';
 
 export type ShellMode = 'disabled' | 'allowlist' | 'unrestricted';
 
+export type LogSensitivity = 'public' | 'redacted' | 'restricted';
+
 export interface SecurityPolicy {
   readOnly: boolean;
   shellMode: ShellMode;
@@ -21,10 +23,29 @@ export interface AgentMetadata {
   platform?: string;
   nodeVersion?: string;
   cliVersion?: string;
+  protocolVersion?: string;
+  capabilities?: string[];
   connectedAt?: string;
   lastHeartbeat?: string;
   localShellMode?: ShellMode;
   localReadOnly?: boolean;
+}
+
+export interface WorkspaceLockStatus {
+  mode: 'idle' | 'reading' | 'writing';
+  activeReaders: number;
+  activeWriter: {
+    toolName: string;
+    targetPath?: string;
+    startedAt: string;
+  } | null;
+  queuedWriters: number;
+  lastConflict: {
+    timestamp: string;
+    toolName: string;
+    path?: string;
+    reason: string;
+  } | null;
 }
 
 export interface FileDiffPayload {
@@ -58,6 +79,9 @@ export interface InvocationLog {
   errorMessage?: string;
   diff?: FileDiffPayload;
   commandOutput?: CommandOutputPayload;
+  sensitivity: LogSensitivity;
+  redactedFields: number;
+  policyVersion?: number;
 }
 
 export interface McpToolAnnotations {
@@ -83,6 +107,9 @@ export interface McpToolSpec {
 }
 
 export interface BridgeStateSnapshot {
+  version: string;
+  relayProtocolVersion: string;
+  policyVersion: number;
   token: string;
   mcpUrlPathAuth: string;
   mcpUrlHeaderAuth: string;
@@ -90,6 +117,7 @@ export interface BridgeStateSnapshot {
   publicBaseUrl: string;
   agent: AgentMetadata;
   policy: SecurityPolicy;
+  workspaceLock: WorkspaceLockStatus;
   logs: InvocationLog[];
   demoSandboxEnabled: boolean;
   activeMcpSessions: number;

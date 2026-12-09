@@ -22,8 +22,8 @@ interface ConnectViewProps {
   onNavigate: (tab: 'connect' | 'monitor' | 'inspector' | 'policy') => void;
 }
 
-type CliProfile = 'safe-default' | 'allowlist' | 'free-cli' | 'readonly';
-type LocalTunnelProvider = 'ngrok' | 'cloudflared';
+type CliProfile = 'readonly-default' | 'allow-write' | 'allowlist' | 'free-cli';
+type LocalTunnelProvider = 'ngrok' | 'cloudflare';
 
 export function ConnectView({
   state,
@@ -34,7 +34,7 @@ export function ConnectView({
   onNavigate,
 }: ConnectViewProps) {
   const [mode, setMode] = useState<BridgeMode>('local-direct');
-  const [cliProfile, setCliProfile] = useState<CliProfile>('safe-default');
+  const [cliProfile, setCliProfile] = useState<CliProfile>('readonly-default');
   const [tunnelProvider, setTunnelProvider] = useState<LocalTunnelProvider>('ngrok');
   const [ngrokDomain, setNgrokDomain] = useState('');
   const [syncKey, setSyncKey] = useState('');
@@ -46,12 +46,12 @@ export function ConnectView({
   const [disconnecting, setDisconnecting] = useState(false);
 
   const profileFlags =
-    cliProfile === 'allowlist'
-      ? ' --allowlist-cli'
-      : cliProfile === 'free-cli'
-        ? ' --allow-all-cli'
-        : cliProfile === 'readonly'
-          ? ' --read-only --no-bash'
+    cliProfile === 'allow-write'
+      ? ' --allow-write'
+      : cliProfile === 'allowlist'
+        ? ' --allow-write --allowlist-cli'
+        : cliProfile === 'free-cli'
+          ? ' --allow-write --allow-all-cli'
           : '';
 
   const urlTokenFlag = authStyle === 'url' ? ' --allow-url-token' : '';
@@ -66,7 +66,7 @@ export function ConnectView({
       ? cleanNgrokDomain
         ? ` --tunnel ngrok --ngrok-domain ${cleanNgrokDomain}`
         : ' --tunnel ngrok'
-      : ' --tunnel cloudflared';
+      : ' --tunnel cloudflare';
 
   const cleanSyncKey = syncKey.trim().replace(/[\r\n"'`$\\]/g, '');
   const syncKeyFlag = mode === 'local-direct' && cleanSyncKey.length >= 12 ? ` --sync-key "${cleanSyncKey}"` : '';
@@ -74,8 +74,8 @@ export function ConnectView({
 
   const startCommand =
     mode === 'local-direct'
-      ? `node geminipro.mjs --dir .${tunnelFlags}${syncKeyFlag}${profileFlags}${urlTokenFlag}${saveConfigFlag}`
-      : `node geminipro.mjs --relay "${state.wsAgentUrl}" --token "${state.token}" --dir .${profileFlags}`;
+      ? `node geminipro.mjs serve --dir .${tunnelFlags}${syncKeyFlag}${profileFlags}${urlTokenFlag}${saveConfigFlag}`
+      : `node geminipro.mjs connect --relay "${state.wsAgentUrl}" --token "${state.token}" --dir .${profileFlags}`;
 
   const handleCopy = (id: string, label: string, text: string) => {
     onCopyText(label, text);
@@ -170,9 +170,9 @@ export function ConnectView({
       <section className="rounded-xl border border-[#1F2937] bg-[#111827] p-6">
         <div className="flex flex-wrap items-start justify-between gap-6 pb-6 border-b border-[#1F2937]">
           <div className="max-w-xl">
-            <h2 className="text-lg font-semibold text-white">连接本地工作区到网页版 Gemini</h2>
+            <h2 className="text-lg font-semibold text-white">GeminiPro v2.0 Local-first CLI 与远程协作</h2>
             <p className="text-sm text-[#94A3B8] mt-1.5 leading-6">
-              极简本地 CLI 体验：仅需一个零依赖脚本文件，无需安装 npm 依赖包，即可通过标准 MCP Streamable HTTP 协议让网页版 Gemini 读写本地文件、打补丁与运行本地 CLI。
+              零依赖单文件本地运行时：支持独立离线执行 <code className="text-[#CBD5E1]">init / doctor / analyze / task / diff / verify</code>，全局默认只读安全基线，并可按需开启本地 MCP 服务或可选云端中继。
             </p>
           </div>
 
@@ -255,10 +255,10 @@ export function ConnectView({
               <div className="flex flex-wrap items-center gap-1.5 mt-3">
                 {(
                   [
-                    { id: 'safe-default', label: '文件与 Git（默认无终端）' },
-                    { id: 'allowlist', label: '开启白名单命令' },
-                    { id: 'free-cli', label: '自由本地 CLI' },
-                    { id: 'readonly', label: '仅只读审阅' },
+                    { id: 'readonly-default', label: '默认只读审阅（安全基线）' },
+                    { id: 'allow-write', label: '开启文件写入' },
+                    { id: 'allowlist', label: '写入 + 白名单命令' },
+                    { id: 'free-cli', label: '写入 + 自由 CLI' },
                   ] as const
                 ).map((item) => (
                   <button
@@ -292,9 +292,9 @@ export function ConnectView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setTunnelProvider('cloudflared')}
+                      onClick={() => setTunnelProvider('cloudflare')}
                       className={`px-2.5 py-1 rounded-md text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        tunnelProvider === 'cloudflared'
+                        tunnelProvider === 'cloudflare'
                           ? 'bg-[#172033] text-white border border-[#2D3A4F]'
                           : 'bg-[#0B0F17] text-[#94A3B8] border border-[#1F2937] hover:text-white'
                       }`}

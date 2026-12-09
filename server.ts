@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -11,15 +12,27 @@ import type {
   ConsoleAuthStatus,
   InvocationLog,
   SecurityPolicy,
+  WorkspaceLockStatus,
 } from './src/shared/types.ts';
 import {
   DEFAULT_SECURITY_POLICY,
+  SHELL_RANK,
+  VersionedPolicyContext,
   getActiveMcpTools,
   isToolBlockedByPolicy,
-} from './src/server/mcpTools.ts';
+  validateToolArguments,
+} from './src/core/policy.ts';
+import { sanitizeAuditLog, type RawInvocationLogInput } from './src/core/redaction.ts';
+import { WorkspaceLockCoordinator } from './src/core/workspaceLock.ts';
+import {
+  GEMINIPRO_VERSION,
+  MCP_PROTOCOL_VERSION,
+  RELAY_PROTOCOL_VERSION,
+  SUPPORTED_RELAY_PROTOCOL_VERSIONS,
+} from './src/core/version.ts';
 import { DemoSandboxWorkspace } from './src/server/demoSandbox.ts';
 import { generateLocalCliScript } from './src/server/cliGenerator.ts';
-import { McpOAuthProvider } from './src/server/mcpOAuth.ts';
+import { FileOAuthStore, McpOAuthProvider, MemoryOAuthStore } from './src/server/mcpOAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,11 +40,11 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 const ALLOW_UNAUTHENTICATED = process.argv.includes('--allow-unauthenticated');
 const REQUIRE_AUTH_IN_PROD = IS_PROD && !ALLOW_UNAUTHENTICATED;
-const SHELL_RANK: Record<SecurityPolicy['shellMode'], number> = {
-  disabled: 0,
-  allowlist: 1,
-  unrestricted: 2,
-};
+const AUDIT_LOG_MAX_ENTRIES = 200;
+const AUDIT_LOG_TTL_MS = Math.max(
+  60_000,
+  Number(process.env.GEMINIPRO_AUDIT_TTL_MS || 24 * 60 * 60 * 1000)
+);
 
 // -------------------- Timing-Safe Crypto & Console Passcode Guard --------------------
 function timingSafeEqualString(a: string, b: string): boolean {
@@ -118,7 +131,6 @@ class ConsoleAuthManager {
       throw new Error('口令长度至少需要 6 位字符。');
     }
     this.claimedHash = hashPasscode(trimmed);
-    // Preserve envLocked & requireAuth invariants across passcode rotations
     this.validSessions.clear();
     const sessionToken = crypto.randomBytes(32).toString('hex');
     this.addSession(sessionToken);
@@ -189,14 +201,15 @@ interface PendingRpcCall {
     durationMs?: number;
     result?: { text: string; diff?: InvocationLog['diff']; commandOutput?: InvocationLog['commandOutput'] };
     error?: string;
+    errorCode?: string;
   }) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
 
 class BridgeStore {
-  token = crypto.randomBytes(32).toString('hex');
-  policy: SecurityPolicy = structuredClone(DEFAULT_SECURITY_POLICY);
+  token = (process.env.GEMINIPRO_TOKEN || '').trim() || crypto.randomBytes(32).toString('hex');
+  policyCtx = new VersionedPolicyContext(DEFAULT_SECURITY_POLICY);
   agent: AgentMetadata = { connected: false };
   agentSocket: WebSocket | null = null;
   consoleSockets = new Map<WebSocket, string | null>();
@@ -206,18 +219,35 @@ class BridgeStore {
   serverStartedAt = new Date().toISOString();
   pendingCalls = new Map<string, PendingRpcCall>();
   sandbox = new DemoSandboxWorkspace();
+  readonly workspaceLock: WorkspaceLockCoordinator;
+
+  constructor() {
+    this.workspaceLock = new WorkspaceLockCoordinator({
+      defaultWaitTimeoutMs: 30_000,
+      onStatusChange: (status) => {
+        this.broadcastConsole({ type: 'lock:updated', workspaceLock: status });
+      },
+    });
+  }
+
+  get policy(): SecurityPolicy {
+    return this.policyCtx.getPolicy();
+  }
+
+  get policyVersion(): number {
+    return this.policyCtx.getVersion();
+  }
 
   getEffectivePolicy(): SecurityPolicy {
-    if (!this.agent.connected) return this.policy;
+    const base = this.policyCtx.getPolicy();
+    if (!this.agent.connected) return base;
     const localReadOnly = Boolean(this.agent.localReadOnly);
-    const localShell = this.agent.localShellMode ?? this.policy.shellMode;
+    const localShell = this.agent.localShellMode ?? base.shellMode;
     const effectiveShell =
-      SHELL_RANK[localShell] < SHELL_RANK[this.policy.shellMode]
-        ? localShell
-        : this.policy.shellMode;
+      SHELL_RANK[localShell] < SHELL_RANK[base.shellMode] ? localShell : base.shellMode;
     return {
-      ...this.policy,
-      readOnly: this.policy.readOnly || localReadOnly,
+      ...base,
+      readOnly: base.readOnly || localReadOnly,
       shellMode: effectiveShell,
     };
   }
@@ -246,12 +276,30 @@ class BridgeStore {
     }
   }
 
-  appendLog(entry: InvocationLog) {
-    this.logs.unshift(entry);
-    if (this.logs.length > 200) {
-      this.logs.length = 200;
+  pruneExpiredLogs() {
+    const cutoff = Date.now() - AUDIT_LOG_TTL_MS;
+    if (this.logs.length === 0) return;
+    this.logs = this.logs.filter((entry) => {
+      const ts = Date.parse(entry.timestamp);
+      return Number.isNaN(ts) || ts >= cutoff;
+    });
+  }
+
+  appendLog(rawEntry: RawInvocationLogInput): InvocationLog {
+    this.pruneExpiredLogs();
+    const sanitized = sanitizeAuditLog(
+      {
+        ...rawEntry,
+        policyVersion: rawEntry.policyVersion ?? this.policyVersion,
+      },
+      this.getEffectivePolicy().deniedPaths
+    );
+    this.logs.unshift(sanitized);
+    if (this.logs.length > AUDIT_LOG_MAX_ENTRIES) {
+      this.logs.length = AUDIT_LOG_MAX_ENTRIES;
     }
-    this.broadcastConsole({ type: 'log:appended', log: entry });
+    this.broadcastConsole({ type: 'log:appended', log: sanitized });
+    return sanitized;
   }
 
   clearLogs() {
@@ -297,7 +345,13 @@ class BridgeStore {
 
   syncPolicyToAgent() {
     if (this.agentSocket && this.agentSocket.readyState === WebSocket.OPEN) {
-      this.agentSocket.send(JSON.stringify({ type: 'policy:update', policy: this.policy }));
+      this.agentSocket.send(
+        JSON.stringify({
+          type: 'policy:update',
+          policy: this.policy,
+          policyVersion: this.policyVersion,
+        })
+      );
     }
   }
 
@@ -322,12 +376,17 @@ class BridgeStore {
   }
 
   getSnapshot(baseUrl: string): BridgeStateSnapshot {
+    this.pruneExpiredLogs();
     const urls = this.buildUrlsFromBase(baseUrl);
     return {
+      version: GEMINIPRO_VERSION,
+      relayProtocolVersion: RELAY_PROTOCOL_VERSION,
+      policyVersion: this.policyVersion,
       token: this.token,
       ...urls,
       agent: this.agent,
       policy: this.policy,
+      workspaceLock: this.workspaceLock.getStatus(),
       logs: this.logs,
       demoSandboxEnabled: this.demoSandboxEnabled,
       activeMcpSessions: this.mcpSessions.size,
@@ -344,6 +403,7 @@ class BridgeStore {
     durationMs?: number;
     result?: { text: string; diff?: InvocationLog['diff']; commandOutput?: InvocationLog['commandOutput'] };
     error?: string;
+    errorCode?: string;
   }> {
     return new Promise((resolve, reject) => {
       if (!this.agentSocket || this.agentSocket.readyState !== WebSocket.OPEN) {
@@ -362,6 +422,7 @@ class BridgeStore {
           callId,
           toolName,
           arguments: args,
+          policyVersion: this.policyVersion,
         })
       );
     });
@@ -415,7 +476,6 @@ async function handleMcpJsonRpc(
   const method = typeof rpc.method === 'string' ? rpc.method : '';
   const params = (rpc.params && typeof rpc.params === 'object' ? rpc.params : {}) as Record<string, unknown>;
 
-  // Any JSON-RPC notification (method starting with notifications/ or missing id) returns 202 Accepted
   if (method.startsWith('notifications/') || id === undefined) {
     return {
       httpStatus: 202,
@@ -428,7 +488,7 @@ async function handleMcpJsonRpc(
     const sessionId = crypto.randomUUID();
     store.trackMcpSession(sessionId);
     const protocolVersion =
-      typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+      typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION;
     const responseBody = {
       jsonrpc: '2.0',
       id,
@@ -439,7 +499,7 @@ async function handleMcpJsonRpc(
         },
         serverInfo: {
           name: 'GeminiPro MCP Bridge',
-          version: '1.5.2',
+          version: GEMINIPRO_VERSION,
         },
       },
     };
@@ -523,12 +583,45 @@ async function handleMcpJsonRpc(
 
   if (method === 'tools/call') {
     const toolName = typeof params.name === 'string' ? params.name : '';
-    const toolArgs = (
-      params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
-    ) as Record<string, unknown>;
+    const rawToolArgs = params.arguments;
 
-    const blockedReason = isToolBlockedByPolicy(toolName, toolArgs, store.getEffectivePolicy());
-    if (blockedReason) {
+    // 1. Runtime JSON Schema argument validation
+    const validation = validateToolArguments(toolName, rawToolArgs);
+    if ('code' in validation) {
+      store.appendLog({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        source,
+        target: 'server',
+        method: 'tools/call',
+        toolName: toolName || '(unknown)',
+        arguments:
+          rawToolArgs && typeof rawToolArgs === 'object' && !Array.isArray(rawToolArgs)
+            ? (rawToolArgs as Record<string, unknown>)
+            : undefined,
+        status: 'error',
+        durationMs: Date.now() - started,
+        resultPreview: validation.message,
+        errorMessage: validation.message,
+      });
+      return {
+        httpStatus: 200,
+        headers: { 'Content-Type': 'application/json' },
+        body: {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: validation.code,
+            message: validation.message,
+          },
+        },
+      };
+    }
+    const toolArgs = validation.args;
+
+    // 2. Entry policy check
+    const entryBlocked = isToolBlockedByPolicy(toolName, toolArgs, store.getEffectivePolicy());
+    if (entryBlocked) {
       store.appendLog({
         id: crypto.randomUUID(),
         timestamp: new Date().toISOString(),
@@ -539,8 +632,8 @@ async function handleMcpJsonRpc(
         arguments: toolArgs,
         status: 'blocked',
         durationMs: Date.now() - started,
-        resultPreview: blockedReason,
-        errorMessage: blockedReason,
+        resultPreview: entryBlocked,
+        errorMessage: entryBlocked,
       });
       return {
         httpStatus: 200,
@@ -549,22 +642,124 @@ async function handleMcpJsonRpc(
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text: `Blocked by GeminiPro policy: ${blockedReason}` }],
+            content: [{ type: 'text', text: `Blocked by GeminiPro policy: ${entryBlocked}` }],
             isError: true,
           },
         },
       };
     }
 
-    // Route 1: Connected Real Local CLI Agent
-    if (store.agent.connected && store.agentSocket?.readyState === WebSocket.OPEN) {
-      try {
-        const relayTimeout = Math.min(store.policy.maxCommandTimeoutMs + 10_000, 190_000);
-        const reply = await store.invokeOnLocalAgent(toolName, toolArgs, relayTimeout);
-        const durationMs = reply.durationMs ?? Date.now() - started;
+    // 3. Execute under Workspace Lock Coordinator (concurrent reads, serialized writes)
+    return store.workspaceLock.runTool(toolName, toolArgs, async () => {
+      // Re-check versioned policy right at the execution boundary (prevents policy-tightening race while queued)
+      const boundaryPolicy = store.getEffectivePolicy();
+      const boundaryPolicyVersion = store.policyVersion;
+      const boundaryBlocked = isToolBlockedByPolicy(toolName, toolArgs, boundaryPolicy);
+      if (boundaryBlocked) {
+        store.appendLog({
+          id: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          source,
+          target: store.agent.connected ? 'local-agent' : 'demo-sandbox',
+          method: 'tools/call',
+          toolName,
+          arguments: toolArgs,
+          status: 'blocked',
+          durationMs: Date.now() - started,
+          resultPreview: boundaryBlocked,
+          errorMessage: boundaryBlocked,
+          policyVersion: boundaryPolicyVersion,
+        });
+        return {
+          httpStatus: 200,
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: `Blocked by GeminiPro policy: ${boundaryBlocked}` }],
+              isError: true,
+            },
+          },
+        };
+      }
 
-        if (!reply.ok) {
-          const errMsg = reply.error || 'Local CLI tool execution failed.';
+      // Route 1: Connected Real Local CLI Agent
+      if (store.agent.connected && store.agentSocket?.readyState === WebSocket.OPEN) {
+        try {
+          const relayTimeout = Math.min(boundaryPolicy.maxCommandTimeoutMs + 10_000, 190_000);
+          const reply = await store.invokeOnLocalAgent(toolName, toolArgs, relayTimeout);
+          const durationMs = reply.durationMs ?? Date.now() - started;
+
+          if (!reply.ok) {
+            const errMsg = reply.error || 'Local CLI tool execution failed.';
+            if (reply.errorCode === 'REVISION_CONFLICT' || /Revision conflict/i.test(errMsg)) {
+              store.workspaceLock.recordConflict(
+                toolName,
+                typeof toolArgs.path === 'string' ? toolArgs.path : undefined,
+                errMsg
+              );
+            }
+            store.appendLog({
+              id: crypto.randomUUID(),
+              timestamp: new Date().toISOString(),
+              source,
+              target: 'local-agent',
+              method: 'tools/call',
+              toolName,
+              arguments: toolArgs,
+              status: 'error',
+              durationMs,
+              resultPreview: errMsg.slice(0, 180),
+              errorMessage: errMsg,
+              policyVersion: boundaryPolicyVersion,
+            });
+            return {
+              httpStatus: 200,
+              headers: { 'Content-Type': 'application/json' },
+              body: {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  content: [{ type: 'text', text: `Error: ${errMsg}` }],
+                  isError: true,
+                },
+              },
+            };
+          }
+
+          const textOut = reply.result?.text ?? '';
+          store.appendLog({
+            id: crypto.randomUUID(),
+            timestamp: new Date().toISOString(),
+            source,
+            target: 'local-agent',
+            method: 'tools/call',
+            toolName,
+            arguments: toolArgs,
+            status: 'ok',
+            durationMs,
+            resultPreview: textOut.split('\n').slice(0, 2).join(' ').slice(0, 180),
+            fullResult: textOut,
+            diff: reply.result?.diff,
+            commandOutput: reply.result?.commandOutput,
+            policyVersion: boundaryPolicyVersion,
+          });
+
+          return {
+            httpStatus: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: textOut }],
+                isError: false,
+              },
+            },
+          };
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'Relay invocation failed.';
           store.appendLog({
             id: crypto.randomUUID(),
             timestamp: new Date().toISOString(),
@@ -574,9 +769,81 @@ async function handleMcpJsonRpc(
             toolName,
             arguments: toolArgs,
             status: 'error',
-            durationMs,
+            durationMs: Date.now() - started,
             resultPreview: errMsg.slice(0, 180),
             errorMessage: errMsg,
+            policyVersion: boundaryPolicyVersion,
+          });
+          return {
+            httpStatus: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: `Relay error: ${errMsg}` }],
+                isError: true,
+              },
+            },
+          };
+        }
+      }
+
+      // Route 2: Built-in Demo Sandbox is restricted strictly to the in-console Inspector.
+      if (source === 'inspector' && store.demoSandboxEnabled) {
+        try {
+          const result = store.sandbox.executeTool(toolName, toolArgs, boundaryPolicy);
+          const durationMs = Date.now() - started;
+          store.appendLog({
+            id: crypto.randomUUID(),
+            timestamp: new Date().toISOString(),
+            source,
+            target: 'demo-sandbox',
+            method: 'tools/call',
+            toolName,
+            arguments: toolArgs,
+            status: 'ok',
+            durationMs,
+            resultPreview: result.text.split('\n').slice(0, 2).join(' ').slice(0, 180),
+            fullResult: result.text,
+            diff: result.diff,
+            commandOutput: result.commandOutput,
+            policyVersion: boundaryPolicyVersion,
+          });
+          return {
+            httpStatus: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: result.text }],
+                isError: false,
+              },
+            },
+          };
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'Sandbox tool execution error.';
+          if (/Revision conflict/i.test(errMsg)) {
+            store.workspaceLock.recordConflict(
+              toolName,
+              typeof toolArgs.path === 'string' ? toolArgs.path : undefined,
+              errMsg
+            );
+          }
+          store.appendLog({
+            id: crypto.randomUUID(),
+            timestamp: new Date().toISOString(),
+            source,
+            target: 'demo-sandbox',
+            method: 'tools/call',
+            toolName,
+            arguments: toolArgs,
+            status: 'error',
+            durationMs: Date.now() - started,
+            resultPreview: errMsg.slice(0, 180),
+            errorMessage: errMsg,
+            policyVersion: boundaryPolicyVersion,
           });
           return {
             httpStatus: 200,
@@ -591,158 +858,39 @@ async function handleMcpJsonRpc(
             },
           };
         }
-
-        const textOut = reply.result?.text ?? '';
-        store.appendLog({
-          id: crypto.randomUUID(),
-          timestamp: new Date().toISOString(),
-          source,
-          target: 'local-agent',
-          method: 'tools/call',
-          toolName,
-          arguments: toolArgs,
-          status: 'ok',
-          durationMs,
-          resultPreview: textOut.split('\n').slice(0, 2).join(' ').slice(0, 180),
-          fullResult: textOut,
-          diff: reply.result?.diff,
-          commandOutput: reply.result?.commandOutput,
-        });
-
-        return {
-          httpStatus: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: textOut }],
-              isError: false,
-            },
-          },
-        };
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Relay invocation failed.';
-        store.appendLog({
-          id: crypto.randomUUID(),
-          timestamp: new Date().toISOString(),
-          source,
-          target: 'local-agent',
-          method: 'tools/call',
-          toolName,
-          arguments: toolArgs,
-          status: 'error',
-          durationMs: Date.now() - started,
-          resultPreview: errMsg.slice(0, 180),
-          errorMessage: errMsg,
-        });
-        return {
-          httpStatus: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: `Relay error: ${errMsg}` }],
-              isError: true,
-            },
-          },
-        };
       }
-    }
 
-    // Route 2: Built-in Demo Sandbox is restricted strictly to the in-console Inspector.
-    // External /mcp clients must NEVER silently fall back to the demo sandbox when the real CLI is offline.
-    if (source === 'inspector' && store.demoSandboxEnabled) {
-      try {
-        const result = store.sandbox.executeTool(toolName, toolArgs, store.policy);
-        const durationMs = Date.now() - started;
-        store.appendLog({
-          id: crypto.randomUUID(),
-          timestamp: new Date().toISOString(),
-          source,
-          target: 'demo-sandbox',
-          method: 'tools/call',
-          toolName,
-          arguments: toolArgs,
-          status: 'ok',
-          durationMs,
-          resultPreview: result.text.split('\n').slice(0, 2).join(' ').slice(0, 180),
-          fullResult: result.text,
-          diff: result.diff,
-          commandOutput: result.commandOutput,
-        });
-        return {
-          httpStatus: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: result.text }],
-              isError: false,
-            },
+      const offlineMsg =
+        source === 'mcp-http'
+          ? 'No local GeminiPro CLI is connected. Start `node geminipro.mjs --relay ...` on your computer before invoking tools.'
+          : 'No local GeminiPro CLI is connected and Demo Sandbox is disabled. Start local CLI or enable Demo Sandbox in the Inspector.';
+      store.appendLog({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        source,
+        target: 'local-agent',
+        method: 'tools/call',
+        toolName,
+        arguments: toolArgs,
+        status: 'error',
+        durationMs: Date.now() - started,
+        resultPreview: offlineMsg,
+        errorMessage: offlineMsg,
+        policyVersion: boundaryPolicyVersion,
+      });
+      return {
+        httpStatus: 200,
+        headers: { 'Content-Type': 'application/json' },
+        body: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: offlineMsg }],
+            isError: true,
           },
-        };
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Sandbox tool execution error.';
-        store.appendLog({
-          id: crypto.randomUUID(),
-          timestamp: new Date().toISOString(),
-          source,
-          target: 'demo-sandbox',
-          method: 'tools/call',
-          toolName,
-          arguments: toolArgs,
-          status: 'error',
-          durationMs: Date.now() - started,
-          resultPreview: errMsg.slice(0, 180),
-          errorMessage: errMsg,
-        });
-        return {
-          httpStatus: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              content: [{ type: 'text', text: `Error: ${errMsg}` }],
-              isError: true,
-            },
-          },
-        };
-      }
-    }
-
-    const offlineMsg =
-      source === 'mcp-http'
-        ? 'No local GeminiPro CLI is connected. Start `node geminipro.mjs --relay ...` on your computer before invoking tools.'
-        : 'No local GeminiPro CLI is connected and Demo Sandbox is disabled. Start local CLI or enable Demo Sandbox in the Inspector.';
-    store.appendLog({
-      id: crypto.randomUUID(),
-      timestamp: new Date().toISOString(),
-      source,
-      target: 'local-agent',
-      method: 'tools/call',
-      toolName,
-      arguments: toolArgs,
-      status: 'error',
-      durationMs: Date.now() - started,
-      resultPreview: offlineMsg,
-      errorMessage: offlineMsg,
-    });
-    return {
-      httpStatus: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: offlineMsg }],
-          isError: true,
         },
-      },
-    };
+      };
+    });
   }
 
   return {
@@ -757,6 +905,21 @@ async function handleMcpJsonRpc(
       },
     },
   };
+}
+
+// -------------------- Persistent OAuth Store Factory --------------------
+function createServerOAuthStore() {
+  if (process.env.GEMINIPRO_EPHEMERAL_OAUTH === '1') {
+    return new MemoryOAuthStore();
+  }
+  const explicitFile = process.env.GEMINIPRO_OAUTH_STATE_FILE?.trim();
+  if (explicitFile) {
+    return new FileOAuthStore(path.resolve(explicitFile));
+  }
+  const stateDir = process.env.GEMINIPRO_STATE_DIR?.trim()
+    ? path.resolve(process.env.GEMINIPRO_STATE_DIR.trim())
+    : path.join(os.homedir(), '.geminipro');
+  return new FileOAuthStore(path.join(stateDir, 'cloud-oauth-state.json'));
 }
 
 // -------------------- Express Application --------------------
@@ -783,6 +946,7 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     next();
   });
+
   const extraAllowedOrigins = new Set(
     (process.env.GEMINIPRO_ALLOWED_ORIGINS || '')
       .split(',')
@@ -792,7 +956,7 @@ async function startServer() {
 
   function isAllowedMcpOrigin(req: Request): boolean {
     const originHeader = req.headers.origin;
-    if (!originHeader) return true; // Non-browser server/CLI clients omit Origin
+    if (!originHeader) return true;
     let parsed: URL;
     try {
       parsed = new URL(originHeader);
@@ -828,12 +992,18 @@ async function startServer() {
     }
   }
 
-  const oauthProvider = new McpOAuthProvider();
+  const oauthStore = createServerOAuthStore();
+  const oauthProvider = new McpOAuthProvider({
+    store: oauthStore,
+    logger: {
+      log: (msg) => console.log(msg),
+      warn: (msg) => console.warn(msg),
+    },
+  });
 
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
-  // Clean JSON syntax & payload error handling (applies MCP Origin/CORS checks before returning JSON-RPC errors)
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
     if ((err instanceof SyntaxError && status === 400) || status === 413) {
@@ -875,9 +1045,12 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'geminipro',
-      version: '1.5.2',
+      version: GEMINIPRO_VERSION,
+      relayProtocolVersion: RELAY_PROTOCOL_VERSION,
+      oauthStore: oauthStore.kind,
       uptimeSec: Math.floor(process.uptime()),
       agentConnected: store.agent.connected,
+      workspaceLock: store.workspaceLock.getStatus(),
     });
   });
 
@@ -962,42 +1135,14 @@ async function startServer() {
 
   app.patch('/api/policy', requireConsoleAuth, (req, res) => {
     const body = req.body as Partial<SecurityPolicy>;
-    const nextPolicy: SecurityPolicy = {
-      readOnly: typeof body.readOnly === 'boolean' ? body.readOnly : store.policy.readOnly,
-      shellMode:
-        body.shellMode === 'disabled' ||
-        body.shellMode === 'allowlist' ||
-        body.shellMode === 'unrestricted'
-          ? body.shellMode
-          : store.policy.shellMode,
-      allowUrlToken:
-        typeof body.allowUrlToken === 'boolean' ? body.allowUrlToken : store.policy.allowUrlToken,
-      allowedCommands: Array.isArray(body.allowedCommands)
-        ? body.allowedCommands
-            .map((c) => String(c).trim())
-            .filter((c) => /^[a-zA-Z0-9._-]+$/.test(c))
-            .slice(0, 60)
-        : store.policy.allowedCommands,
-      deniedPaths: Array.isArray(body.deniedPaths)
-        ? body.deniedPaths
-            .map((p) => String(p).trim())
-            .filter((p) => p.length > 0 && p.length <= 120)
-            .slice(0, 60)
-        : store.policy.deniedPaths,
-      maxCommandTimeoutMs:
-        typeof body.maxCommandTimeoutMs === 'number'
-          ? Math.min(180_000, Math.max(5_000, Math.round(body.maxCommandTimeoutMs)))
-          : store.policy.maxCommandTimeoutMs,
-      maxOutputBytes:
-        typeof body.maxOutputBytes === 'number'
-          ? Math.min(262_144, Math.max(4_096, Math.round(body.maxOutputBytes)))
-          : store.policy.maxOutputBytes,
-    };
-
-    store.policy = nextPolicy;
+    const updated = store.policyCtx.applyPatch(body);
     store.syncPolicyToAgent();
-    store.broadcastConsole({ type: 'policy:updated', policy: store.policy });
-    res.json({ policy: store.policy });
+    store.broadcastConsole({
+      type: 'policy:updated',
+      policy: updated.policy,
+      policyVersion: updated.version,
+    });
+    res.json({ policy: updated.policy, policyVersion: updated.version });
   });
 
   app.patch('/api/sandbox', requireConsoleAuth, (req, res) => {
@@ -1020,21 +1165,27 @@ async function startServer() {
   });
 
   app.get('/api/download/cli', requireConsoleAuth, (req, res) => {
-    const urls = store.buildUrlsFromBase(resolvePublicBaseUrl(req));
-    const script = generateLocalCliScript({
-      defaultRelayUrl: urls.wsAgentUrl,
-      defaultToken: store.token,
-      policy: store.policy,
-    });
-    const inlinePreview = req.query.preview === '1';
-    if (inlinePreview) {
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    try {
+      const urls = store.buildUrlsFromBase(resolvePublicBaseUrl(req));
+      const script = generateLocalCliScript({
+        defaultRelayUrl: urls.wsAgentUrl,
+        defaultToken: store.token,
+        policy: store.policy,
+      });
+      const inlinePreview = req.query.preview === '1';
+      if (inlinePreview) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(script);
+        return;
+      }
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="geminipro.mjs"');
       res.send(script);
-      return;
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'CLI bundle unavailable. Run npm run build:cli first.',
+      });
     }
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="geminipro.mjs"');
-    res.send(script);
   });
 
   app.post('/api/inspector/call', requireConsoleAuth, async (req, res) => {
@@ -1053,7 +1204,7 @@ async function startServer() {
     });
   });
 
-  // ---------- MCP OAuth 2.1 Authorization Server (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256) ----------
+  // ---------- MCP OAuth 2.1 Authorization Server ----------
   const applyOAuthDiscoveryCors = (res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -1186,7 +1337,7 @@ async function startServer() {
     res.status(result.status).send(result.body);
   });
 
-  // ---------- MCP Streamable HTTP Endpoints (For Gemini Web & External MCP Clients) ----------
+  // ---------- MCP Streamable HTTP Endpoints ----------
   function verifyMcpRequestToken(req: Request, pathToken?: string): boolean {
     const bearer = extractBearerToken(req);
     if (bearer && (timingSafeEqualString(bearer, store.token) || oauthProvider.verifyAccessToken(bearer))) {
@@ -1234,10 +1385,8 @@ async function startServer() {
       return;
     }
 
-    // Streamable HTTP 2025-03-26: ANY request carrying an unknown/terminated Mcp-Session-Id MUST return 404
-    const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
-      ? req.headers['mcp-session-id'].trim()
-      : '';
+    const sessionHeader =
+      typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
 
     if (sessionHeader && !store.mcpSessions.has(sessionHeader)) {
       res.status(404).json({
@@ -1291,6 +1440,7 @@ async function startServer() {
         });
         return;
       }
+      // Execute batch items through WorkspaceLockCoordinator (reads run concurrently, writes serialize safely)
       const results = await Promise.all(
         req.body.map((item) =>
           item && typeof item === 'object' && !Array.isArray(item)
@@ -1499,6 +1649,16 @@ async function startServer() {
 
       if (msg.type === 'agent:hello' && msg.payload && typeof msg.payload === 'object') {
         const p = msg.payload as Record<string, unknown>;
+        const requestedProtocol =
+          typeof p.protocolVersion === 'string' && p.protocolVersion.trim()
+            ? p.protocolVersion.trim()
+            : '1.0';
+        const supported = (SUPPORTED_RELAY_PROTOCOL_VERSIONS as readonly string[]).includes(requestedProtocol);
+        const negotiatedProtocol = supported ? requestedProtocol : RELAY_PROTOCOL_VERSION;
+        const capabilities = Array.isArray(p.capabilities)
+          ? p.capabilities.filter((c): c is string => typeof c === 'string').slice(0, 32)
+          : [];
+
         store.agent = {
           connected: true,
           agentId,
@@ -1508,6 +1668,8 @@ async function startServer() {
           platform: String(p.platform || ''),
           nodeVersion: String(p.nodeVersion || ''),
           cliVersion: String(p.cliVersion || '1.0.0'),
+          protocolVersion: negotiatedProtocol,
+          capabilities,
           connectedAt: store.agent.connectedAt,
           lastHeartbeat: new Date().toISOString(),
           localShellMode:
@@ -1518,6 +1680,18 @@ async function startServer() {
               : 'disabled',
           localReadOnly: Boolean(p.localReadOnly),
         };
+
+        ws.send(
+          JSON.stringify({
+            type: 'server:hello',
+            payload: {
+              serverVersion: GEMINIPRO_VERSION,
+              protocolVersion: negotiatedProtocol,
+              compatible: supported,
+              policyVersion: store.policyVersion,
+            },
+          })
+        );
         store.syncPolicyToAgent();
         store.broadcastConsole({ type: 'agent:status', agent: store.agent });
         return;
@@ -1530,6 +1704,14 @@ async function startServer() {
           gitBranch: typeof msg.gitBranch === 'string' ? msg.gitBranch : store.agent.gitBranch,
         };
         store.broadcastConsole({ type: 'agent:status', agent: store.agent });
+        return;
+      }
+
+      if (msg.type === 'lock:status' && msg.workspaceLock && typeof msg.workspaceLock === 'object') {
+        store.broadcastConsole({
+          type: 'lock:updated',
+          workspaceLock: msg.workspaceLock as WorkspaceLockStatus,
+        });
         return;
       }
 
@@ -1547,6 +1729,7 @@ async function startServer() {
                 : never
               : never,
             error: typeof msg.error === 'string' ? msg.error : undefined,
+            errorCode: typeof msg.errorCode === 'string' ? msg.errorCode : undefined,
           });
         }
       }
@@ -1568,7 +1751,10 @@ async function startServer() {
     store.consoleSockets.set(ws, boundSession);
     const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
     const proto = forwardedProto || 'http';
-    const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.headers.host || `localhost:${PORT}`;
+    const host =
+      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.headers.host ||
+      `localhost:${PORT}`;
     ws.send(
       JSON.stringify({
         type: 'state:init',
@@ -1582,7 +1768,7 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[GeminiPro] Server listening on http://0.0.0.0:${PORT}`);
+    console.log(`[GeminiPro] Server v${GEMINIPRO_VERSION} listening on http://0.0.0.0:${PORT}`);
   });
 
   const shutdown = () => {

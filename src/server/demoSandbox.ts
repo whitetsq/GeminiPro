@@ -3,12 +3,15 @@ import type {
   FileDiffPayload,
   SecurityPolicy,
 } from '../shared/types.ts';
+import { matchesDeniedPattern } from '../core/policy.ts';
+import { computeFileRevision, RevisionConflictError } from '../core/workspaceLock.ts';
 import { applyPatchEdits, computeUnifiedDiff, type PatchEdit } from './diffUtil.ts';
 
 export interface SandboxExecutionResult {
   text: string;
   diff?: FileDiffPayload;
   commandOutput?: CommandOutputPayload;
+  revision?: string;
 }
 
 const INITIAL_SANDBOX_FILES: Record<string, string> = {
@@ -78,24 +81,6 @@ const INITIAL_SANDBOX_FILES: Record<string, string> = {
     '',
   ].join('\n'),
 };
-
-function matchesDeniedPattern(relPath: string, patterns: string[]): boolean {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const baseName = normalized.split('/').pop() ?? normalized;
-
-  for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) continue;
-    const escaped = pattern
-      .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*/g, '.*');
-    const regex = new RegExp(`^${escaped}$`, 'i');
-    if (regex.test(normalized) || regex.test(baseName)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function normalizeSandboxPath(inputPath: string, deniedPaths: string[]): string {
   const cleaned = inputPath.replace(/\\/g, '/').trim().replace(/^\/+/, '');
@@ -186,6 +171,7 @@ export class DemoSandboxWorkspace {
         if (content === undefined) {
           throw new Error(`File not found in sandbox workspace: ${target}`);
         }
+        const revision = computeFileRevision(content);
         const lines = content.split('\n');
         const startLine = Math.max(1, Number(args.startLine ?? 1));
         const endLine = Math.min(lines.length, Number(args.endLine ?? startLine + 249));
@@ -194,7 +180,8 @@ export class DemoSandboxWorkspace {
           .map((line, idx) => `${String(startLine + idx).padStart(4, ' ')} | ${line}`)
           .join('\n');
         return {
-          text: `File: ${target} (lines ${startLine}-${endLine} of ${lines.length})\n${slice}`,
+          text: `File: ${target} (lines ${startLine}-${endLine} of ${lines.length}, revision: ${revision})\n${slice}`,
+          revision,
         };
       }
 
@@ -231,11 +218,23 @@ export class DemoSandboxWorkspace {
         const target = normalizeSandboxPath(String(args.path ?? ''), policy.deniedPaths);
         const nextContent = String(args.content ?? '');
         const prevContent = this.files.get(target) ?? '';
+        const expectedRevision =
+          typeof args.expectedRevision === 'string' && args.expectedRevision.trim()
+            ? args.expectedRevision.trim()
+            : '';
+        if (expectedRevision) {
+          const currentRevision = computeFileRevision(prevContent);
+          if (currentRevision !== expectedRevision) {
+            throw new RevisionConflictError(target, expectedRevision, currentRevision);
+          }
+        }
         this.files.set(target, nextContent);
+        const nextRevision = computeFileRevision(nextContent);
         const diff = computeUnifiedDiff(target, prevContent, nextContent, 'write');
         return {
-          text: `Wrote ${target} (+${diff.additions} / -${diff.deletions} lines).\n\n${diff.unifiedDiff}`,
+          text: `Wrote ${target} (+${diff.additions} / -${diff.deletions} lines, revision: ${nextRevision}).\n\n${diff.unifiedDiff}`,
           diff,
+          revision: nextRevision,
         };
       }
 
@@ -245,13 +244,25 @@ export class DemoSandboxWorkspace {
         if (prevContent === undefined) {
           throw new Error(`Cannot patch missing file: ${target}`);
         }
+        const expectedRevision =
+          typeof args.expectedRevision === 'string' && args.expectedRevision.trim()
+            ? args.expectedRevision.trim()
+            : '';
+        if (expectedRevision) {
+          const currentRevision = computeFileRevision(prevContent);
+          if (currentRevision !== expectedRevision) {
+            throw new RevisionConflictError(target, expectedRevision, currentRevision);
+          }
+        }
         const edits = args.edits as PatchEdit[];
         const { content: nextContent, appliedCount } = applyPatchEdits(prevContent, edits);
         this.files.set(target, nextContent);
+        const nextRevision = computeFileRevision(nextContent);
         const diff = computeUnifiedDiff(target, prevContent, nextContent, 'patch');
         return {
-          text: `Applied ${appliedCount} edit(s) to ${target} (+${diff.additions} / -${diff.deletions} lines).\n\n${diff.unifiedDiff}`,
+          text: `Applied ${appliedCount} edit(s) to ${target} (+${diff.additions} / -${diff.deletions} lines, revision: ${nextRevision}).\n\n${diff.unifiedDiff}`,
           diff,
+          revision: nextRevision,
         };
       }
 
